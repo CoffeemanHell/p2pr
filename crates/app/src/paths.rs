@@ -107,6 +107,12 @@ pub fn mark_of_the_web(_p: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// True for the errors Windows returns when the volume has no alternate data streams:
+/// ERROR_INVALID_NAME (the `:` in the stream path) and ERROR_NOT_SUPPORTED.
+pub fn streams_unsupported(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(123 | 50))
+}
+
 fn taken(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
 }
@@ -162,16 +168,12 @@ pub fn create_dirs_within(base: &Path, rel: &Path) -> std::io::Result<()> {
 
 /// Moves `from` to a free name derived from `target` without replacing an existing file.
 pub fn publish(from: &Path, target: &Path) -> std::io::Result<PathBuf> {
+    use std::io::ErrorKind::AlreadyExists;
     loop {
         let cand = unique_path(target);
-        let placed = match place(from, &cand) {
-            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-                let (tmp, mut out) = create_temp(&cand)?;
-                let r = std::io::copy(&mut std::fs::File::open(from)?, &mut out)
-                    .and_then(|_| place(&tmp, &cand));
-                let _ = std::fs::remove_file(&tmp);
-                r
-            }
+        let placed = match std::fs::hard_link(from, &cand) {
+            // Cross-device or no hard links (FAT, exFAT): copy instead.
+            Err(e) if e.kind() != AlreadyExists => copy_new(from, &cand),
             r => r,
         };
         match placed {
@@ -179,50 +181,28 @@ pub fn publish(from: &Path, target: &Path) -> std::io::Result<PathBuf> {
                 let _ = std::fs::remove_file(from);
                 return Ok(cand);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == AlreadyExists => continue,
             Err(e) => return Err(e),
         }
     }
 }
 
-/// Makes `src` visible at `dst`, failing with `AlreadyExists` instead of replacing `dst`.
-fn place(src: &Path, dst: &Path) -> std::io::Result<()> {
-    use std::io::ErrorKind::{AlreadyExists, CrossesDevices};
-    match std::fs::hard_link(src, dst) {
-        Ok(()) => Ok(()),
-        Err(e) if matches!(e.kind(), AlreadyExists | CrossesDevices) => Err(e),
-        // shortcut: without hard links (FAT, exFAT) reserve-then-rename stays racy against local processes.
-        Err(_) => {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(dst)?;
-            std::fs::rename(src, dst).inspect_err(|_| {
-                let _ = std::fs::remove_file(dst);
-            })
-        }
-    }
+/// Copies `src` into `dst`, which must not exist yet; the file written is the one created here.
+fn copy_new(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut input = std::fs::File::open(src)?;
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)?;
+    std::io::copy(&mut input, &mut out)
+        .map(drop)
+        // shortcut: cleanup removes by path, so a file swapped in during the copy could go; check identity if that matters.
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(dst);
+        })
 }
 
 /// Creates `p` as a new regular file, removing whatever entry (a symlink included) was there.
-/// Creates a new hidden file next to `near`, never touching an existing one.
-fn create_temp(near: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
-    let name = near.file_name().unwrap_or_default().to_string_lossy();
-    for n in 0u32.. {
-        let tmp = near.with_file_name(format!(".{name}.{}.{n}.p2ps-tmp", std::process::id()));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-        {
-            Ok(f) => return Ok((tmp, f)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    unreachable!()
-}
-
 pub fn create_fresh(p: &Path) -> std::io::Result<std::fs::File> {
     match std::fs::remove_file(p) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
@@ -238,16 +218,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn temp_file_never_replaces_existing() {
-        let dir = std::env::temp_dir().join(format!("p2ps-tmp-{}", std::process::id()));
+    fn copy_new_never_replaces_existing() {
+        let dir = std::env::temp_dir().join(format!("p2ps-copy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("a.txt");
-        let taken = dir.join(format!(".a.txt.{}.0.p2ps-tmp", std::process::id()));
-        std::fs::write(&taken, b"keep").unwrap();
-        let (tmp, _f) = create_temp(&target).unwrap();
-        assert_ne!(tmp, taken);
-        assert_eq!(std::fs::read(&taken).unwrap(), b"keep");
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dst, b"keep").unwrap();
+        let err = copy_new(&src, &dst).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"keep");
+        std::fs::remove_file(&dst).unwrap();
+        copy_new(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_stream_errors_count_as_unsupported() {
+        let e = std::io::Error::from_raw_os_error;
+        assert!(streams_unsupported(&e(123)));
+        assert!(streams_unsupported(&e(50)));
+        assert!(!streams_unsupported(&e(206)));
+        assert!(!streams_unsupported(&e(161)));
+        assert!(!streams_unsupported(&std::io::Error::other("x")));
     }
 
     fn e(p: &str) -> Entry {
@@ -256,6 +249,17 @@ mod tests {
             size: 1,
             hash: [0; 32],
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mark_is_written_on_ntfs() {
+        let p = std::env::temp_dir().join(format!("p2ps-motw-{}", std::process::id()));
+        std::fs::write(&p, b"x").unwrap();
+        mark_of_the_web(&p).unwrap();
+        let mark = std::fs::read_to_string(format!("{}:Zone.Identifier", p.display())).unwrap();
+        assert!(mark.contains("ZoneId=3"));
+        std::fs::remove_file(&p).unwrap();
     }
 
     #[test]

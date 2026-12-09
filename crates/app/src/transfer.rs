@@ -14,7 +14,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use crate::{
     manifest::{Entry, hash_file},
     paths::{
-        create_dirs_within, create_fresh, mark_of_the_web, publish, sanitize, validate_manifest,
+        create_dirs_within, create_fresh, mark_of_the_web, publish, sanitize, streams_unsupported,
+        validate_manifest,
     },
 };
 
@@ -321,12 +322,7 @@ async fn recv_inner(
             return Err(fail(conn, &not_verified(&entry.path)));
         }
         match mark_of_the_web(part) {
-            // FAT and exFAT have no alternate data streams to hold the mark.
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::InvalidFilename | std::io::ErrorKind::Unsupported
-                ) => {}
+            Err(e) if streams_unsupported(&e) => {}
             r => r.map_err(|e| fail(conn, &format!("Zone.Identifier: {e}")))?,
         }
         let rel = &rels[index];
