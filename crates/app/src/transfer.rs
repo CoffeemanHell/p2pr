@@ -320,8 +320,14 @@ async fn recv_inner(
             let _ = ack(&mut ctl_tx, index, false).await;
             return Err(fail(conn, &not_verified(&entry.path)));
         }
-        if let Err(e) = mark_of_the_web(part) {
-            tracing::warn!("Zone.Identifier: {e}");
+        match mark_of_the_web(part) {
+            // FAT and exFAT have no alternate data streams to hold the mark.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::InvalidFilename | std::io::ErrorKind::Unsupported
+                ) => {}
+            r => r.map_err(|e| fail(conn, &format!("Zone.Identifier: {e}")))?,
         }
         let rel = &rels[index];
         let (part, fin_dir, target, done_path) = (
