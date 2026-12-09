@@ -233,7 +233,8 @@ fn copy_mark(src: &Path, dst: &Path) -> std::io::Result<()> {
             Err(e) if streams_unsupported(&e) => Ok(()),
             r => r,
         },
-        Err(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || streams_unsupported(&e) => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
