@@ -1,0 +1,38 @@
+[Unit]
+Description=p2ps rendezvous server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=p2ps
+Group=p2ps
+ExecStart=/usr/local/bin/p2ps-server run
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+StateDirectory=p2ps
+StateDirectoryMode=0700
+LogsDirectory=p2ps
+StandardOutput=append:/var/log/p2ps/p2ps.log
+StandardError=append:/var/log/p2ps/p2ps.log
+ReadOnlyPaths=/etc/p2ps
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

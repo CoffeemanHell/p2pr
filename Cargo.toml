@@ -1,0 +1,37 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/CoffeemanHell/p2pr"
+
+[workspace.dependencies]
+p2ps-proto = { path = "crates/proto" }
+p2ps-server = { path = "crates/server" }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "fs", "time", "signal", "sync", "io-util"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+ring = "0.17"
+blake3 = { version = "1.8", features = ["rayon"] }
+serde = { version = "1.0", features = ["derive"] }
+postcard = { version = "1.2", features = ["use-std"] }
+data-encoding = "2.11"
+socket2 = "0.6"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "clipboard"] }
+rfd = "0.18"
+directories = "6.0"
+fs4 = "1.1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+strip = true

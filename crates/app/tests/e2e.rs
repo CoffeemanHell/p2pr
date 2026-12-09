@@ -1,0 +1,549 @@
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use p2ps::{
+    AppError, PeerInfo, bind_endpoint, establish, local_candidate, rendezvous_connect,
+    rendezvous_create, rendezvous_join,
+};
+use p2ps_proto::{Identity, Invite, PeerOffer, Role, RoomSecret, peer_mac};
+use p2ps_server::{
+    ServerConfig, spawn_for_test,
+    tokens::{TokenRole, add_token, to_hex},
+};
+
+pub struct Net {
+    pub send_invite: Invite,
+    pub recv_invite: Invite,
+    _reload: p2ps_server::ReloadHandle,
+}
+
+pub fn tempdir() -> PathBuf {
+    let d = std::env::temp_dir().join(format!("p2ps-e2e-{}", to_hex(&RoomSecret::random().0)));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+pub async fn net() -> Net {
+    let d = tempdir();
+    let tokens = d.join("tokens");
+    let st = add_token(&tokens, "ali", TokenRole::Send).unwrap();
+    let rt = add_token(&tokens, "veli", TokenRole::Recv).unwrap();
+    let cfg = ServerConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        state_dir: d,
+        tokens,
+        source_url: "https://example.org/src".into(),
+    };
+    let (addr, pin, reload) = spawn_for_test(cfg).await.unwrap();
+    let server = addr.to_string();
+    Net {
+        send_invite: Invite {
+            server: server.clone(),
+            pin,
+            token: st,
+        },
+        recv_invite: Invite {
+            server,
+            pin,
+            token: rt,
+        },
+        _reload: reload,
+    }
+}
+
+fn offer(ep: &quinn::Endpoint, id: &Identity, key: &[u8; 32], role: Role) -> PeerOffer {
+    let port = ep.local_addr().unwrap().port();
+    PeerOffer {
+        fp: id.fp,
+        mac: peer_mac(key, role, &id.fp),
+        local_addrs: local_candidate(port),
+    }
+}
+
+struct Side {
+    ep: quinn::Endpoint,
+    id: Identity,
+    peer: PeerInfo,
+}
+
+async fn pair(n: &Net, tamper: bool) -> (Side, Side, [u8; 32]) {
+    let secret = RoomSecret::random();
+    let key = secret.key();
+    let s_ep = bind_endpoint().unwrap();
+    let r_ep = bind_endpoint().unwrap();
+    let s_id = Identity::generate().unwrap();
+    let r_id = Identity::generate().unwrap();
+    let s_rv = rendezvous_connect(&s_ep, &n.send_invite).await.unwrap();
+    assert_eq!(s_rv.source_url, "https://example.org/src");
+    let r_rv = rendezvous_connect(&r_ep, &n.recv_invite).await.unwrap();
+    let mut s_offer = offer(&s_ep, &s_id, &key, Role::Sender);
+    if tamper {
+        s_offer.mac[0] ^= 1;
+    }
+    let r_offer = offer(&r_ep, &r_id, &key, Role::Receiver);
+    let (wtx, wrx) = tokio::sync::oneshot::channel();
+    let room = secret.room_id();
+    let sender = tokio::spawn(rendezvous_create(s_rv, room, s_offer, move || {
+        let _ = wtx.send(());
+    }));
+    wrx.await.unwrap();
+    let r_peer = rendezvous_join(r_rv, room, r_offer).await.unwrap();
+    let s_peer = sender.await.unwrap().unwrap();
+    assert_eq!(
+        (s_peer.name.as_str(), r_peer.name.as_str()),
+        ("veli", "ali")
+    );
+    (
+        Side {
+            ep: s_ep,
+            id: s_id,
+            peer: s_peer,
+        },
+        Side {
+            ep: r_ep,
+            id: r_id,
+            peer: r_peer,
+        },
+        key,
+    )
+}
+
+#[tokio::test]
+async fn two_clients_connect_directly() {
+    let n = net().await;
+    let (s, r, key) = pair(&n, false).await;
+    let (sc, rc) = tokio::join!(
+        establish(&s.ep, Role::Sender, &s.id, &key, &s.peer),
+        establish(&r.ep, Role::Receiver, &r.id, &key, &r.peer)
+    );
+    let (sc, rc) = (sc.unwrap(), rc.unwrap());
+    let mut w = rc.open_uni().await.unwrap();
+    w.write_all(b"hi").await.unwrap();
+    w.finish().unwrap();
+    let mut rd = sc.accept_uni().await.unwrap();
+    assert_eq!(rd.read_to_end(16).await.unwrap(), b"hi");
+}
+
+#[tokio::test]
+async fn tampered_mac_rejected() {
+    let n = net().await;
+    let (_s, r, key) = pair(&n, true).await;
+    let res = establish(&r.ep, Role::Receiver, &r.id, &key, &r.peer).await;
+    assert!(matches!(res, Err(AppError::PeerAuth)));
+}
+
+#[tokio::test]
+async fn bad_token_reports_server_error() {
+    let n = net().await;
+    let ep = bind_endpoint().unwrap();
+    let inv = Invite {
+        token: [0; 32],
+        ..n.send_invite.clone()
+    };
+    let res = rendezvous_connect(&ep, &inv).await;
+    assert!(matches!(
+        res,
+        Err(AppError::Server(p2ps_proto::ErrorCode::Denied))
+    ));
+}
+
+#[tokio::test]
+async fn unreachable_peer_times_out() {
+    let ep = bind_endpoint().unwrap();
+    let id = Identity::generate().unwrap();
+    let other = Identity::generate().unwrap();
+    let key = [5u8; 32];
+    let peer = PeerInfo {
+        observed: "192.0.2.1:9".parse().unwrap(),
+        offer: PeerOffer {
+            fp: other.fp,
+            mac: peer_mac(&key, Role::Sender, &other.fp),
+            local_addrs: vec![],
+        },
+        name: "ali".into(),
+    };
+    let t = Instant::now();
+    let res = establish(&ep, Role::Receiver, &id, &key, &peer).await;
+    assert!(matches!(res, Err(AppError::NoDirect)));
+    assert!(t.elapsed() < Duration::from_secs(17));
+}
+
+mod transfer {
+    use std::{
+        path::{Path, PathBuf},
+        sync::{Arc, mpsc},
+        time::Duration,
+    };
+
+    use p2ps::{Ctrl, Entry, Event, Progress, receive, recv_files, send, send_files};
+    use p2ps_proto::{
+        ALPN_PEER, Identity, client_config, peer_transport, read_big, server_config, write_big,
+    };
+
+    use super::{net, tempdir};
+
+    fn b3(data: &[u8]) -> [u8; 32] {
+        *blake3::hash(data).as_bytes()
+    }
+
+    async fn wait_for(rx: &mpsc::Receiver<Event>, pred: impl Fn(&Event) -> bool) -> Event {
+        loop {
+            match rx.try_recv() {
+                Ok(e) if pred(&e) => return e,
+                Ok(Event::Failed(f)) => panic!("failed: {f}"),
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => {
+                    tokio::time::sleep(Duration::from_millis(1)).await
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    async fn final_event(rx: &mpsc::Receiver<Event>) -> Event {
+        loop {
+            match rx.try_recv() {
+                Ok(e @ (Event::Done(_) | Event::Failed(_))) => return e,
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => {
+                    tokio::time::sleep(Duration::from_millis(5)).await
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    struct Run {
+        sender: tokio::task::JoinHandle<()>,
+        receiver: tokio::task::JoinHandle<()>,
+        srx: mpsc::Receiver<Event>,
+        rrx: mpsc::Receiver<Event>,
+    }
+
+    async fn start(inputs: Vec<PathBuf>, dest: &Path) -> (Run, super::Net) {
+        let n = net().await;
+        let (stx, srx) = mpsc::channel();
+        let (rtx, rrx) = mpsc::channel();
+        let sender = tokio::spawn(send(n.send_invite.clone(), inputs, stx));
+        let Event::Code(code) = wait_for(&srx, |e| matches!(e, Event::Code(_))).await else {
+            unreachable!()
+        };
+        let receiver = tokio::spawn(receive(
+            n.recv_invite.clone(),
+            code,
+            dest.to_path_buf(),
+            rtx,
+        ));
+        (
+            Run {
+                sender,
+                receiver,
+                srx,
+                rrx,
+            },
+            n,
+        )
+    }
+
+    async fn run(inputs: Vec<PathBuf>, dest: &Path) -> (Event, Event) {
+        let (r, _n) = start(inputs, dest).await;
+        let (s, v) = (final_event(&r.srx).await, final_event(&r.rrx).await);
+        (s, v)
+    }
+
+    #[tokio::test]
+    async fn transfer_folder_roundtrip() {
+        let src = tempdir();
+        let dest = tempdir();
+        let root = src.join("Klasör");
+        std::fs::create_dir_all(root.join("alt")).unwrap();
+        std::fs::write(root.join("a.txt"), b"merhaba").unwrap();
+        std::fs::write(root.join("alt/boş.bin"), b"").unwrap();
+        let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(root.join("alt/büyük.bin"), &big).unwrap();
+        let single = src.join("tek.txt");
+        std::fs::write(&single, b"tek").unwrap();
+        let (s, r) = run(vec![root, single], &dest).await;
+        assert!(matches!(s, Event::Done(_)), "{s:?}");
+        let Event::Done(paths) = r else {
+            panic!("{r:?}")
+        };
+        assert_eq!(paths.len(), 4);
+        assert_eq!(
+            std::fs::read(dest.join("Klasör/a.txt")).unwrap(),
+            b"merhaba"
+        );
+        assert_eq!(std::fs::read(dest.join("Klasör/alt/boş.bin")).unwrap(), b"");
+        assert_eq!(
+            std::fs::read(dest.join("Klasör/alt/büyük.bin")).unwrap(),
+            big
+        );
+        assert_eq!(std::fs::read(dest.join("tek.txt")).unwrap(), b"tek");
+        let leftovers: Vec<_> = walk(&dest)
+            .into_iter()
+            .filter(|p| p.to_string_lossy().contains(".p2ps-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    fn walk(d: &Path) -> Vec<PathBuf> {
+        let mut out = vec![];
+        for e in std::fs::read_dir(d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                out.extend(walk(&p));
+            } else {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn name_conflict_gets_suffix() {
+        let src = tempdir();
+        let dest = tempdir();
+        std::fs::write(src.join("a.txt"), b"yeni").unwrap();
+        std::fs::write(dest.join("a.txt"), b"eski").unwrap();
+        let (_, r) = run(vec![src.join("a.txt")], &dest).await;
+        assert_eq!(r, Event::Done(vec![dest.join("a (1).txt")]));
+        assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"eski");
+        assert_eq!(std::fs::read(dest.join("a (1).txt")).unwrap(), b"yeni");
+    }
+
+    #[tokio::test]
+    async fn resume_after_abort() {
+        let src = tempdir();
+        let dest = tempdir();
+        let size = 256u64 << 20;
+        let data: Vec<u8> = (0..size)
+            .map(|i| (i.wrapping_mul(2654435761) >> 7) as u8)
+            .collect();
+        std::fs::write(src.join("v.bin"), &data).unwrap();
+        let (r, _n) = start(vec![src.join("v.bin")], &dest).await;
+        wait_for(
+            &r.rrx,
+            |e| matches!(e, Event::Transfer(p) if p.done > 0 && p.done < p.total),
+        )
+        .await;
+        r.receiver.abort();
+        r.sender.abort();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let part = std::fs::metadata(dest.join("v.bin.p2ps-part"))
+            .unwrap()
+            .len();
+        assert!(part > 0 && part < size, "{part}");
+        let (r2, _n2) = start(vec![src.join("v.bin")], &dest).await;
+        let Event::Transfer(first) = wait_for(&r2.rrx, |e| matches!(e, Event::Transfer(_))).await
+        else {
+            unreachable!()
+        };
+        assert!(first.done > 0, "{first:?}");
+        assert!(matches!(final_event(&r2.rrx).await, Event::Done(_)));
+        assert_eq!(b3(&std::fs::read(dest.join("v.bin")).unwrap()), b3(&data));
+    }
+
+    #[tokio::test]
+    async fn resume_beyond_4gib_sparse() {
+        let src = tempdir();
+        let dest = tempdir();
+        let size = 5u64 << 30;
+        let f = std::fs::File::create(src.join("z.img")).unwrap();
+        f.set_len(size).unwrap();
+        let mut h = blake3::Hasher::new();
+        let zeros = vec![0u8; 16 << 20];
+        for _ in 0..size / zeros.len() as u64 {
+            h.update_rayon(&zeros);
+        }
+        let hash = *h.finalize().as_bytes();
+        let part = std::fs::File::create(dest.join("z.img.p2ps-part")).unwrap();
+        part.set_len(size - (1 << 20)).unwrap();
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        std::fs::write(dest.join("z.img.p2ps-meta"), hex).unwrap();
+        let (r, _n) = start(vec![src.join("z.img")], &dest).await;
+        let Event::Transfer(first) = wait_for(&r.rrx, |e| matches!(e, Event::Transfer(_))).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            first,
+            Progress {
+                done: size - (1 << 20),
+                total: size
+            }
+        );
+        assert!(matches!(final_event(&r.rrx).await, Event::Done(_)));
+        assert_eq!(std::fs::metadata(dest.join("z.img")).unwrap().len(), size);
+    }
+
+    #[tokio::test]
+    async fn changed_source_fails_cleanly() {
+        let src = tempdir();
+        let dest = tempdir();
+        let p = src.join("c.bin");
+        std::fs::write(&p, vec![1u8; 1 << 20]).unwrap();
+        let (r, _n) = start(vec![p.clone()], &dest).await;
+        let mut data = std::fs::read(&p).unwrap();
+        data[100] = 2;
+        std::fs::write(&p, &data).unwrap();
+        assert!(matches!(final_event(&r.rrx).await, Event::Failed(_)));
+        assert!(matches!(final_event(&r.srx).await, Event::Failed(_)));
+        assert!(walk(&dest).is_empty(), "{:?}", walk(&dest));
+    }
+
+    #[tokio::test]
+    async fn bad_code_fails() {
+        let n = net().await;
+        let (tx, rx) = mpsc::channel();
+        receive(n.recv_invite.clone(), "ABC".into(), tempdir(), tx).await;
+        assert_eq!(
+            final_event(&rx).await,
+            Event::Failed("Kod geçersiz veya süresi dolmuş.".into())
+        );
+    }
+
+    async fn direct() -> (quinn::Connection, quinn::Connection) {
+        let s = Identity::generate().unwrap();
+        let c = Identity::generate().unwrap();
+        let mut sc = server_config(&s, ALPN_PEER, Some(c.fp)).unwrap();
+        sc.transport_config(Arc::new(peer_transport()));
+        let server = quinn::Endpoint::server(sc, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut cc = client_config(s.fp, ALPN_PEER, Some(&c)).unwrap();
+        cc.transport_config(Arc::new(peer_transport()));
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client.set_default_client_config(cc);
+        let (a, b) = tokio::join!(
+            async { server.accept().await.unwrap().await.unwrap() },
+            async { client.connect(addr, "p2ps").unwrap().await.unwrap() }
+        );
+        (a, b)
+    }
+
+    async fn raw_sender(
+        conn: &quinn::Connection,
+        entries: Vec<Entry>,
+    ) -> (quinn::SendStream, quinn::RecvStream, Vec<u64>) {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_big(&mut send, &Ctrl::Manifest(entries))
+            .await
+            .unwrap();
+        let offsets = match read_big::<Ctrl>(&mut recv).await {
+            Ok(Ctrl::Offsets(o)) => o,
+            _ => vec![],
+        };
+        (send, recv, offsets)
+    }
+
+    async fn raw_stream(conn: &quinn::Connection, index: u32, offset: u64, data: &[u8]) {
+        if let Ok(mut s) = conn.open_uni().await {
+            let mut head = index.to_be_bytes().to_vec();
+            head.extend_from_slice(&offset.to_be_bytes());
+            let _ = s.write_all(&head).await;
+            let _ = s.write_all(data).await;
+            let _ = s.finish();
+        }
+    }
+
+    #[tokio::test]
+    async fn malicious_manifest_rejected() {
+        let base = tempdir();
+        let dest = base.join("in");
+        std::fs::create_dir_all(&dest).unwrap();
+        let (s, r) = direct().await;
+        let bad = vec![Entry {
+            path: "../x".into(),
+            size: 1,
+            hash: [0; 32],
+        }];
+        let (res, _) = tokio::join!(recv_files(&r, &dest, |_| {}), raw_sender(&s, bad));
+        assert!(res.is_err());
+        assert!(!base.join("x").exists() && !base.join("x.p2ps-part").exists());
+    }
+
+    #[tokio::test]
+    async fn bad_offsets_rejected_by_sender() {
+        let src = tempdir();
+        std::fs::write(src.join("a"), b"abc").unwrap();
+        let entries = vec![Entry {
+            path: "a".into(),
+            size: 3,
+            hash: b3(b"abc"),
+        }];
+        let (s, r) = direct().await;
+        let receiver = async {
+            let (mut send, mut recv) = r.accept_bi().await.unwrap();
+            let _m: Ctrl = read_big(&mut recv).await.unwrap();
+            write_big(&mut send, &Ctrl::Offsets(vec![4])).await.unwrap();
+            let _ = r.closed().await;
+        };
+        let sources = [src.join("a")];
+        let (res, _) = tokio::join!(send_files(&s, &entries, &sources, |_| {}), receiver);
+        assert_eq!(res.unwrap_err().to_string(), "Alıcıdan geçersiz yanıt.");
+    }
+
+    #[tokio::test]
+    async fn excess_bytes_rejected_by_receiver() {
+        let dest = tempdir();
+        let (s, r) = direct().await;
+        let entries = vec![Entry {
+            path: "a".into(),
+            size: 5,
+            hash: b3(b"hello"),
+        }];
+        let sender = async {
+            let (_send, _recv, _o) = raw_sender(&s, entries).await;
+            raw_stream(&s, 0, 0, b"hello world 123").await;
+            let _ = s.closed().await;
+        };
+        let (res, _) = tokio::join!(recv_files(&r, &dest, |_| {}), sender);
+        assert_eq!(res.unwrap_err().to_string(), "Göndericiden geçersiz veri.");
+        assert!(!dest.join("a").exists());
+    }
+
+    #[tokio::test]
+    async fn duplicate_index_rejected_by_receiver() {
+        let dest = tempdir();
+        let (s, r) = direct().await;
+        let entries = vec![
+            Entry {
+                path: "a".into(),
+                size: 3,
+                hash: b3(b"abc"),
+            },
+            Entry {
+                path: "b".into(),
+                size: 3,
+                hash: b3(b"def"),
+            },
+        ];
+        let sender = async {
+            let (_send, _recv, _o) = raw_sender(&s, entries).await;
+            raw_stream(&s, 0, 0, b"abc").await;
+            raw_stream(&s, 0, 0, b"abc").await;
+            let _ = s.closed().await;
+        };
+        let (res, _) = tokio::join!(recv_files(&r, &dest, |_| {}), sender);
+        assert_eq!(res.unwrap_err().to_string(), "Göndericiden geçersiz veri.");
+        assert!(!dest.join("b").exists());
+    }
+}
+
+#[tokio::test]
+async fn waiting_sender_survives_idle_timeout() {
+    let n = net().await;
+    let ep = bind_endpoint().unwrap();
+    let rv = rendezvous_connect(&ep, &n.send_invite).await.unwrap();
+    let id = Identity::generate().unwrap();
+    let secret = RoomSecret::random();
+    let o = offer(&ep, &id, &secret.key(), Role::Sender);
+    let waiting = rendezvous_create(rv, secret.room_id(), o, || {});
+    let res = tokio::time::timeout(Duration::from_secs(35), waiting).await;
+    assert!(
+        res.is_err(),
+        "rendezvous ended early: {:?}",
+        res.map(|r| r.map(|p| p.name))
+    );
+}

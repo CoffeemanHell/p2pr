@@ -1,0 +1,21 @@
+[package]
+name = "p2ps-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tokio.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+ring.workspace = true
+blake3.workspace = true
+serde.workspace = true
+postcard.workspace = true
+data-encoding.workspace = true
+anyhow.workspace = true
