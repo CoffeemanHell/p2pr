@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use p2ps_proto::Invite;
 
 use crate::{
@@ -96,8 +96,7 @@ enum Screen {
         input: String,
         error: Option<String>,
     },
-    Home,
-    Receive {
+    Home {
         code: String,
     },
     Job(Job),
@@ -116,10 +115,13 @@ pub struct App {
 }
 
 impl App {
-    pub fn new() -> anyhow::Result<Self> {
+    pub fn new(ctx: &egui::Context) -> anyhow::Result<Self> {
+        apply_theme(ctx);
         let settings = config::load();
         let screen = match settings.invite.as_deref().and_then(Invite::decode) {
-            Some(_) => Screen::Home,
+            Some(_) => Screen::Home {
+                code: String::new(),
+            },
             None => Screen::Setup {
                 input: String::new(),
                 error: None,
@@ -211,71 +213,99 @@ impl eframe::App for App {
             while let Ok(e) = job.rx.try_recv() {
                 job.apply(e, &mut self.source);
             }
+            if !job.finished() {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
         }
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 10.0;
-            let next = match &mut self.screen {
-                Screen::Setup { input, error } => setup(ui, input, error.as_deref()),
-                Screen::Home => home(ui, self.hint),
-                Screen::Receive { code } => receive(ui, code),
-                Screen::Job(job) => job_view(ui, job),
-                Screen::Settings { input, error } => settings(
-                    ui,
-                    input,
-                    error.as_deref(),
-                    &self.settings,
-                    self.source.as_deref(),
-                ),
-            };
-            match next {
-                Action::None => {}
-                Action::SaveInvite(s) => match self.save_invite(&s) {
-                    Ok(()) => self.screen = Screen::Home,
-                    Err(e) => self.show_error(e),
-                },
-                Action::PickFiles => {
-                    if let Some(files) = rfd::FileDialog::new().pick_files() {
-                        self.start_send(&ctx, files);
-                    }
+        let mut next = Action::None;
+        egui::Panel::top("bar")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(BAR)
+                    .inner_margin(Margin::symmetric(12, 6)),
+            )
+            .show(ui, |ui| next = title_bar(ui, &self.screen));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(12)))
+            .show(ui, |ui| {
+                let body = egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        page(ui, |ui| match &mut self.screen {
+                            Screen::Setup { input, error } => setup(ui, input, error.as_deref()),
+                            Screen::Home { code } => home(ui, code, self.hint),
+                            Screen::Job(job) => job_view(ui, job),
+                            Screen::Settings { input, error } => settings(
+                                ui,
+                                input,
+                                error.as_deref(),
+                                &self.settings,
+                                self.source.as_deref(),
+                            ),
+                        })
+                    })
+                    .inner;
+                if !matches!(body, Action::None) {
+                    next = body;
                 }
-                Action::PickFolders => {
-                    if let Some(dirs) = rfd::FileDialog::new().pick_folders() {
-                        self.start_send(&ctx, dirs);
-                    }
+            });
+        self.act(&ctx, next);
+    }
+}
+
+impl App {
+    fn act(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::None => {}
+            Action::SaveInvite(s) => match self.save_invite(&s) {
+                Ok(()) => self.go_home(),
+                Err(e) => self.show_error(e),
+            },
+            Action::PickFiles => {
+                if let Some(files) = rfd::FileDialog::new().pick_files() {
+                    self.start_send(ctx, files);
                 }
-                Action::OpenReceive => {
-                    self.screen = Screen::Receive {
-                        code: String::new(),
-                    }
+            }
+            Action::PickFolders => {
+                if let Some(dirs) = rfd::FileDialog::new().pick_folders() {
+                    self.start_send(ctx, dirs);
                 }
-                Action::Begin(code) => self.start_receive(&ctx, code),
-                Action::Cancel => {
-                    if let Screen::Job(job) = &self.screen {
-                        job.task.abort();
-                    }
-                    self.screen = Screen::Home;
+            }
+            Action::Begin(code) => self.start_receive(ctx, code),
+            Action::Cancel => {
+                if let Screen::Job(job) = &self.screen {
+                    job.task.abort();
                 }
-                Action::Home => self.screen = Screen::Home,
-                Action::OpenSettings => {
-                    self.screen = Screen::Settings {
-                        input: self.settings.invite.clone().unwrap_or_default(),
-                        error: None,
-                    }
+                self.go_home();
+            }
+            Action::Home => self.go_home(),
+            Action::OpenSettings => {
+                self.screen = Screen::Settings {
+                    input: self.settings.invite.clone().unwrap_or_default(),
+                    error: None,
                 }
-                Action::PickDownloadDir => {
-                    if let Some(dir) = rfd::FileDialog::new()
-                        .set_directory(self.download_dir())
-                        .pick_folder()
-                    {
-                        let old = self.settings.download_dir.replace(dir);
-                        if let Err(e) = config::save(&self.settings) {
-                            self.settings.download_dir = old;
-                            self.show_error(save_failed(&e));
-                        }
+            }
+            Action::PickDownloadDir => {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_directory(self.download_dir())
+                    .pick_folder()
+                {
+                    let old = self.settings.download_dir.replace(dir);
+                    if let Err(e) = config::save(&self.settings) {
+                        self.settings.download_dir = old;
+                        self.show_error(save_failed(&e));
                     }
                 }
             }
-        });
+        }
+    }
+
+    fn go_home(&mut self) {
+        self.screen = Screen::Home {
+            code: String::new(),
+        };
     }
 }
 
@@ -284,7 +314,6 @@ enum Action {
     SaveInvite(String),
     PickFiles,
     PickFolders,
-    OpenReceive,
     Begin(String),
     Cancel,
     Home,
@@ -292,80 +321,233 @@ enum Action {
     PickDownloadDir,
 }
 
+const BG: Color32 = Color32::from_rgb(0x28, 0x2c, 0x33);
+const BAR: Color32 = Color32::from_rgb(0x2f, 0x34, 0x3e);
+const FIELD: Color32 = Color32::from_rgb(0x22, 0x25, 0x2b);
+const BORDER: Color32 = Color32::from_rgb(0x3b, 0x41, 0x4d);
+const TEXT: Color32 = Color32::from_rgb(0xdc, 0xe0, 0xe5);
+const MUTED: Color32 = Color32::from_rgb(0x8b, 0x91, 0x9e);
+const ACCENT: Color32 = Color32::from_rgb(0x74, 0xad, 0xe8);
+const SUCCESS: Color32 = Color32::from_rgb(0xa1, 0xc1, 0x81);
+const DANGER: Color32 = Color32::from_rgb(0xd0, 0x72, 0x77);
+const RADIUS: CornerRadius = CornerRadius::same(4);
+const ROW: f32 = 26.0;
+const MAX_WIDTH: f32 = 520.0;
+
+fn apply_theme(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.all_styles_mut(|style| {
+        let v = &mut style.visuals;
+        v.dark_mode = true;
+        v.override_text_color = Some(TEXT);
+        v.panel_fill = BG;
+        v.window_fill = BAR;
+        v.extreme_bg_color = FIELD;
+        v.faint_bg_color = BAR;
+        v.hyperlink_color = ACCENT;
+        v.error_fg_color = DANGER;
+        v.selection.bg_fill = ACCENT.gamma_multiply(0.35);
+        v.selection.stroke = Stroke::new(1.0, ACCENT);
+        v.text_cursor.stroke = Stroke::new(1.5, ACCENT);
+        for (w, fill, stroke) in [
+            (&mut v.widgets.noninteractive, BG, BORDER),
+            (&mut v.widgets.inactive, BAR, BORDER),
+            (
+                &mut v.widgets.hovered,
+                Color32::from_rgb(0x36, 0x3c, 0x47),
+                BORDER,
+            ),
+            (
+                &mut v.widgets.active,
+                Color32::from_rgb(0x3e, 0x45, 0x51),
+                ACCENT,
+            ),
+            (&mut v.widgets.open, BAR, BORDER),
+        ] {
+            w.corner_radius = RADIUS;
+            w.bg_fill = fill;
+            w.weak_bg_fill = fill;
+            w.bg_stroke = Stroke::new(1.0, stroke);
+            w.fg_stroke = Stroke::new(1.0, TEXT);
+            w.expansion = 0.0;
+        }
+        style.interaction.selectable_labels = false;
+        let s = &mut style.spacing;
+        s.item_spacing = Vec2::new(8.0, 6.0);
+        s.button_padding = Vec2::new(10.0, 4.0);
+        s.interact_size.y = ROW;
+        use egui::{FontFamily, FontId, TextStyle};
+        style.text_styles = [
+            (
+                TextStyle::Heading,
+                FontId::new(14.0, FontFamily::Proportional),
+            ),
+            (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
+            (
+                TextStyle::Button,
+                FontId::new(13.0, FontFamily::Proportional),
+            ),
+            (
+                TextStyle::Small,
+                FontId::new(11.5, FontFamily::Proportional),
+            ),
+            (
+                TextStyle::Monospace,
+                FontId::new(12.5, FontFamily::Monospace),
+            ),
+        ]
+        .into();
+    });
+}
+
+fn page<R>(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let width = ui.available_width().min(MAX_WIDTH);
+    let side = (ui.available_width() - width) / 2.0;
+    ui.horizontal_top(|ui| {
+        ui.add_space(side);
+        ui.vertical(|ui| {
+            ui.set_width(width);
+            body(ui)
+        })
+        .inner
+    })
+    .inner
+}
+
+fn title_bar(ui: &mut egui::Ui, screen: &Screen) -> Action {
+    let mut action = Action::None;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("p2ps").strong());
+        let title = match screen {
+            Screen::Settings { .. } => Some("Ayarlar"),
+            Screen::Job(job) if job.role == Role::Send => Some("Gönder"),
+            Screen::Job(_) => Some("Al"),
+            _ => None,
+        };
+        if let Some(t) = title {
+            ui.label(RichText::new(format!("/  {t}")).color(MUTED));
+        }
+        let (label, target) = match screen {
+            Screen::Home { .. } => ("Ayarlar", Action::OpenSettings),
+            Screen::Settings { .. } => ("Kapat", Action::Home),
+            _ => return,
+        };
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ghost(ui, label).clicked() {
+                action = target;
+            }
+        });
+    });
+    action
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.label(RichText::new(title).small().strong().color(MUTED));
+}
+
+fn divider(ui: &mut egui::Ui) {
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(6.0);
+}
+
+fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(text).color(BG).strong())
+            .fill(ACCENT)
+            .stroke(Stroke::NONE)
+            .min_size(Vec2::new(0.0, ROW)),
+    )
+}
+
+fn button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(text).min_size(Vec2::new(0.0, ROW)))
+}
+
+fn ghost(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(RichText::new(text).color(MUTED)).frame(false))
+}
+
+/// A text field filling the row, followed by one action button on its right.
+fn field_row(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    hint: &str,
+    mono: bool,
+    label: &str,
+    enabled: bool,
+) -> (egui::Response, bool) {
+    ui.horizontal(|ui| {
+        let galley = ui.fonts_mut(|f| {
+            f.layout_no_wrap(
+                label.to_string(),
+                egui::TextStyle::Button.resolve(ui.style()),
+                TEXT,
+            )
+        });
+        let btn = galley.size().x + ui.spacing().button_padding.x * 2.0;
+        let width = ui.available_width() - btn - ui.spacing().item_spacing.x;
+        let mut edit = egui::TextEdit::singleline(value)
+            .hint_text(RichText::new(hint).color(MUTED))
+            .margin(Margin::symmetric(8, 5));
+        if mono {
+            edit = edit.font(egui::TextStyle::Monospace);
+        }
+        let field = ui.add_sized([width, ROW], edit);
+        let clicked = ui
+            .add_enabled_ui(enabled, |ui| primary(ui, label))
+            .inner
+            .clicked();
+        (field, clicked)
+    })
+    .inner
+}
+
+fn colored(ui: &mut egui::Ui, text: &str, color: Color32) {
+    ui.label(RichText::new(text).color(color));
+}
+
 fn save_failed(e: &anyhow::Error) -> String {
     format!("Ayarlar kaydedilemedi: {e:#}")
 }
 
-fn error_text(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).color(Color32::from_rgb(0xd0, 0x40, 0x40)));
-}
-
-fn setup(ui: &mut egui::Ui, input: &mut String, error: Option<&str>) -> Action {
-    ui.heading("Davet");
-    ui.add(
-        egui::TextEdit::singleline(input)
-            .hint_text("Daveti yapıştır")
-            .desired_width(f32::INFINITY),
-    );
+fn setup(ui: &mut egui::Ui, value: &mut String, error: Option<&str>) -> Action {
+    section(ui, "Davet");
+    ui.label(RichText::new("Yöneticinin verdiği davet satırını yapıştır.").color(MUTED));
+    let (_, save) = field_row(ui, value, "p2ps1:…", true, "Kaydet", true);
     if let Some(e) = error {
-        error_text(ui, e);
+        colored(ui, e, DANGER);
     }
-    if ui.button("Kaydet").clicked() {
-        Action::SaveInvite(input.clone())
+    if save {
+        Action::SaveInvite(value.clone())
     } else {
         Action::None
     }
 }
 
-fn home(ui: &mut egui::Ui, hint: Option<&str>) -> Action {
+fn home(ui: &mut egui::Ui, code: &mut String, hint: Option<&str>) -> Action {
     let mut action = Action::None;
+    section(ui, "Gönder");
     ui.horizontal(|ui| {
-        if ui
-            .add(egui::Button::new(RichText::new("Dosya gönder").size(18.0)))
-            .clicked()
-        {
+        if primary(ui, "Dosya seç…").clicked() {
             action = Action::PickFiles;
         }
-        if ui
-            .add(egui::Button::new(RichText::new("Klasör gönder").size(18.0)))
-            .clicked()
-        {
+        if button(ui, "Klasör seç…").clicked() {
             action = Action::PickFolders;
         }
-        if ui
-            .add(egui::Button::new(RichText::new("Al").size(18.0)))
-            .clicked()
-        {
-            action = Action::OpenReceive;
-        }
     });
+    divider(ui);
+    section(ui, "Al");
+    let ready = !code.trim().is_empty();
+    let (field, start) = field_row(ui, code, "Kodu yapıştır", true, "Başla", ready);
+    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if ready && (start || enter) {
+        action = Action::Begin(code.trim().to_string());
+    }
     if let Some(h) = hint {
-        ui.label(RichText::new(h).small());
+        divider(ui);
+        ui.label(RichText::new(h).small().color(MUTED));
     }
-    ui.separator();
-    if ui.button("Ayarlar").clicked() {
-        action = Action::OpenSettings;
-    }
-    action
-}
-
-fn receive(ui: &mut egui::Ui, code: &mut String) -> Action {
-    ui.heading("Al");
-    let edit = ui.add(
-        egui::TextEdit::singleline(code)
-            .hint_text("Kodu yapıştır")
-            .desired_width(f32::INFINITY),
-    );
-    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    let mut action = Action::None;
-    ui.horizontal(|ui| {
-        if ui.button("Başla").clicked() || enter {
-            action = Action::Begin(code.trim().to_string());
-        }
-        if ui.button("Geri").clicked() {
-            action = Action::Home;
-        }
-    });
     action
 }
 
@@ -389,42 +571,46 @@ fn human_duration(secs: f64) -> String {
     }
 }
 
-fn job_view(ui: &mut egui::Ui, job: &Job) -> Action {
-    ui.heading(if job.role == Role::Send {
-        "Gönder"
-    } else {
-        "Al"
+fn status(ui: &mut egui::Ui, text: &str) {
+    ui.horizontal(|ui| {
+        ui.add(egui::Spinner::new().size(12.0).color(MUTED));
+        ui.label(RichText::new(text).color(MUTED));
     });
+}
+
+fn bar(ui: &mut egui::Ui, frac: f32) {
+    ui.add(
+        egui::ProgressBar::new(frac)
+            .fill(ACCENT)
+            .desired_height(4.0)
+            .corner_radius(CornerRadius::same(2)),
+    );
+}
+
+fn job_view(ui: &mut egui::Ui, job: &Job) -> Action {
+    let sending = job.role == Role::Send;
     if let Some(peer) = &job.peer {
-        let label = if job.role == Role::Send {
-            "Alıcı"
-        } else {
-            "Gönderen"
-        };
-        ui.label(
-            RichText::new(format!("{label}: {peer}"))
-                .size(18.0)
-                .strong(),
-        );
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(if sending { "Alıcı" } else { "Gönderen" }).color(MUTED));
+            ui.label(RichText::new(peer).strong());
+        });
     }
     if let Some(f) = &job.failed {
-        error_text(ui, f);
+        colored(ui, f, DANGER);
     } else if let Some(paths) = &job.done {
-        ui.label(
-            RichText::new(if job.role == Role::Send {
-                "Gönderildi."
-            } else {
-                "Alındı."
-            })
-            .size(18.0),
-        );
-        if job.role == Role::Receive {
+        colored(ui, if sending { "Gönderildi." } else { "Alındı." }, SUCCESS);
+        if !sending {
             egui::ScrollArea::vertical()
-                .max_height(ui.available_height() - 60.0)
+                .id_salt("received")
+                .max_height(160.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     for p in paths {
-                        ui.label(p.display().to_string());
+                        ui.label(
+                            RichText::new(p.display().to_string())
+                                .monospace()
+                                .color(MUTED),
+                        );
                     }
                 });
         }
@@ -434,9 +620,10 @@ fn job_view(ui: &mut egui::Ui, job: &Job) -> Action {
         } else {
             p.done as f32 / p.total as f32
         };
-        ui.add(egui::ProgressBar::new(frac).show_percentage());
+        bar(ui, frac);
         let mut line = format!(
-            "{} / {}",
+            "%{:.0} · {} / {}",
+            frac * 100.0,
             human_bytes(p.done as f64),
             human_bytes(p.total as f64)
         );
@@ -447,29 +634,47 @@ fn job_view(ui: &mut egui::Ui, job: &Job) -> Action {
                 human_duration((p.total - p.done) as f64 / speed)
             );
         }
-        ui.label(line);
+        ui.label(RichText::new(line).small().color(MUTED));
     } else if job.connecting {
-        ui.label("Bağlanılıyor…");
+        status(ui, "Doğrudan bağlantı kuruluyor…");
     } else if let Some(code) = &job.code {
-        ui.label("Kod:");
-        ui.add(egui::Label::new(RichText::new(code).monospace().size(22.0)).selectable(true));
-        if ui.button("Kopyala").clicked() {
-            ui.ctx().copy_text(code.clone());
-        }
+        section(ui, "Kod");
+        ui.horizontal(|ui| {
+            egui::Frame::new()
+                .fill(FIELD)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(RADIUS)
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(code).monospace().color(TEXT))
+                            .selectable(true),
+                    );
+                });
+            if button(ui, "Kopyala").clicked() {
+                ui.ctx().copy_text(code.clone());
+            }
+        });
         if job.waiting {
-            ui.label("Alıcı bekleniyor");
+            status(ui, "Alıcı bekleniyor…");
         }
     } else if let Some((done, total)) = job.preparing {
-        let pct = (done * 100).checked_div(total).unwrap_or(100);
-        ui.label(format!("Hazırlanıyor… %{pct}"));
+        let frac = if total == 0 {
+            1.0
+        } else {
+            done as f32 / total as f32
+        };
+        status(ui, &format!("Hazırlanıyor… %{:.0}", frac * 100.0));
+        bar(ui, frac);
     } else {
-        ui.label("Bağlanılıyor…");
+        status(ui, "Sunucuya bağlanılıyor…");
     }
+    divider(ui);
     if job.finished() {
-        if ui.button("Ana ekran").clicked() {
+        if primary(ui, "Ana ekran").clicked() {
             return Action::Home;
         }
-    } else if ui.button("İptal").clicked() {
+    } else if button(ui, "İptal").clicked() {
         return Action::Cancel;
     }
     Action::None
@@ -477,52 +682,50 @@ fn job_view(ui: &mut egui::Ui, job: &Job) -> Action {
 
 fn settings(
     ui: &mut egui::Ui,
-    input: &mut String,
+    value: &mut String,
     error: Option<&str>,
     s: &Settings,
     source: Option<&str>,
 ) -> Action {
     let mut action = Action::None;
-    ui.heading("Ayarlar");
-    ui.label("Davet");
-    ui.add(egui::TextEdit::singleline(input).desired_width(f32::INFINITY));
-    if let Some(e) = error {
-        error_text(ui, e);
+    section(ui, "Davet");
+    if field_row(ui, value, "p2ps1:…", true, "Kaydet", true).1 {
+        action = Action::SaveInvite(value.clone());
     }
+    if let Some(e) = error {
+        colored(ui, e, DANGER);
+    }
+    divider(ui);
+    section(ui, "İndirme klasörü");
     ui.horizontal(|ui| {
-        if ui.button("Kaydet").clicked() {
-            action = Action::SaveInvite(input.clone());
+        if button(ui, "Değiştir").clicked() {
+            action = Action::PickDownloadDir;
         }
-    });
-    ui.horizontal(|ui| {
         let dir = s
             .download_dir
             .as_ref()
             .map(|d| d.display().to_string())
             .unwrap_or_else(|| "İndirilenler".into());
-        ui.label(format!("İndirme klasörü: {dir}"));
-        if ui.button("Değiştir").clicked() {
-            action = Action::PickDownloadDir;
-        }
+        ui.add(egui::Label::new(RichText::new(dir).monospace()).truncate());
     });
-    ui.separator();
-    ui.label(RichText::new("Hakkında").strong());
-    ui.label(format!(
-        "p2ps {} · AGPL-3.0-or-later",
-        env!("CARGO_PKG_VERSION")
-    ));
+    divider(ui);
+    section(ui, "Hakkında");
+    ui.label(
+        RichText::new(format!(
+            "p2ps {} · AGPL-3.0-or-later",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .color(MUTED),
+    );
     let repo = env!("CARGO_PKG_REPOSITORY");
     if !repo.is_empty() {
         ui.hyperlink(repo);
     }
     if let Some(src) = source {
         ui.horizontal(|ui| {
-            ui.label("Sunucu kaynak kodu:");
+            ui.label(RichText::new("Sunucu kaynak kodu").color(MUTED));
             ui.hyperlink(src);
         });
-    }
-    if ui.button("Geri").clicked() {
-        action = Action::Home;
     }
     action
 }
