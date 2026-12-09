@@ -13,7 +13,9 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::{
     manifest::{Entry, hash_file},
-    paths::{create_dirs_within, create_fresh, mark_of_the_web, publish, validate_manifest},
+    paths::{
+        create_dirs_within, create_fresh, mark_of_the_web, publish, sanitize, validate_manifest,
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,9 +160,23 @@ enum Resume {
     Done(PathBuf),
 }
 
+fn read_record(dest: &Path, done: &Path) -> Option<PathBuf> {
+    if !std::fs::symlink_metadata(done).ok()?.is_file() {
+        return None;
+    }
+    let rel = sanitize(&std::fs::read_to_string(done).ok()?)?;
+    let mut cur = dest.to_path_buf();
+    for c in rel.parent()?.components() {
+        cur.push(c);
+        if !std::fs::symlink_metadata(&cur).ok()?.is_dir() {
+            return None;
+        }
+    }
+    Some(dest.join(rel))
+}
+
 fn resume_state(dest: &Path, part: &Path, done: &Path, entry: &Entry) -> Resume {
-    if let Ok(rel) = std::fs::read_to_string(done) {
-        let fin = dest.join(&rel);
+    if let Some(fin) = read_record(dest, done) {
         let unchanged = std::fs::symlink_metadata(&fin)
             .is_ok_and(|m| m.is_file() && m.len() == entry.size)
             && hash_file(&fin, &AtomicBool::new(false), |_| {})
@@ -318,8 +334,12 @@ async fn recv_inner(
         let fin = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
             create_dirs_within(&fin_dir, &rel_parent)?;
             let fin = publish(&part, &target)?;
-            let rel = fin.strip_prefix(&fin_dir).unwrap_or(&fin);
-            create_fresh(&done_path)?.write_all(rel.to_string_lossy().as_bytes())?;
+            let rel: Vec<_> = fin
+                .strip_prefix(&fin_dir)?
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            create_fresh(&done_path)?.write_all(rel.join("/").as_bytes())?;
             Ok(fin)
         })
         .await?
@@ -386,6 +406,33 @@ mod tests {
                 hash: [0; 32],
             })
             .collect()
+    }
+
+    #[test]
+    fn completion_record_must_stay_inside_dest() {
+        let base = std::env::temp_dir().join(format!("p2ps-rec-{}", std::process::id()));
+        let dest = base.join("dest");
+        std::fs::create_dir_all(dest.join("d")).unwrap();
+        std::fs::write(base.join("outside"), b"x").unwrap();
+        let rec = dest.join("r.done");
+        for bad in ["../outside", "/etc/passwd", "d/../../outside", ""] {
+            std::fs::write(&rec, bad).unwrap();
+            assert_eq!(read_record(&dest, &rec), None, "{bad}");
+        }
+        std::fs::write(&rec, "d/a.txt").unwrap();
+        assert_eq!(read_record(&dest, &rec), Some(dest.join("d").join("a.txt")));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&base, dest.join("link")).unwrap();
+            std::fs::write(&rec, "link/outside").unwrap();
+            assert_eq!(read_record(&dest, &rec), None);
+            let other = dest.join("other.done");
+            std::fs::write(&other, "d/a.txt").unwrap();
+            std::fs::remove_file(&rec).unwrap();
+            std::os::unix::fs::symlink(&other, &rec).unwrap();
+            assert_eq!(read_record(&dest, &rec), None);
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
