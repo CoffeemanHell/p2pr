@@ -170,13 +170,49 @@ pub fn publish(from: &Path, target: &Path) -> std::io::Result<PathBuf> {
             .open(&cand)
         {
             Ok(_) => {
-                std::fs::rename(from, &cand)?;
-                return Ok(cand);
+                return match move_onto(from, &cand) {
+                    Ok(()) => Ok(cand),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&cand);
+                        Err(e)
+                    }
+                };
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
     }
+}
+
+fn move_onto(from: &Path, reserved: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, reserved) {
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            let tmp = reserved.with_file_name(format!(
+                ".{}.p2ps-tmp",
+                reserved.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            let copied = create_fresh(&tmp)
+                .and_then(|mut out| std::io::copy(&mut std::fs::File::open(from)?, &mut out))
+                .and_then(|_| std::fs::rename(&tmp, reserved));
+            if copied.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            copied?;
+            std::fs::remove_file(from)
+        }
+        r => r,
+    }
+}
+
+/// Creates `p` as a new regular file, removing whatever entry (a symlink included) was there.
+pub fn create_fresh(p: &Path) -> std::io::Result<std::fs::File> {
+    match std::fs::remove_file(p) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    opts.open(p)
 }
 
 #[cfg(test)]
@@ -310,6 +346,32 @@ mod tests {
         assert_eq!(got, d.join("a (1).txt"));
         assert_eq!(std::fs::read_to_string(&dst).unwrap(), "old");
         assert_eq!(std::fs::read_to_string(&got).unwrap(), "new");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn publish_failure_leaves_no_reservation() {
+        let d = std::env::temp_dir().join(format!("p2ps-pubf-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(publish(&d.join("missing"), &d.join("a.txt")).is_err());
+        assert!(!d.join("a.txt").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_fresh_does_not_follow_symlink() {
+        let d = std::env::temp_dir().join(format!("p2ps-fresh-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("victim"), b"keep").unwrap();
+        std::os::unix::fs::symlink(d.join("victim"), d.join("x.part")).unwrap();
+        create_fresh(&d.join("x.part")).unwrap();
+        assert_eq!(std::fs::read(d.join("victim")).unwrap(), b"keep");
+        assert!(
+            std::fs::symlink_metadata(d.join("x.part"))
+                .unwrap()
+                .is_file()
+        );
         std::fs::remove_dir_all(&d).unwrap();
     }
 

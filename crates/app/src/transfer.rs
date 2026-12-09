@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use std::{
     io::SeekFrom,
     path::{Path, PathBuf},
@@ -12,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::{
     manifest::{Entry, hash_file},
-    paths::{create_dirs_within, mark_of_the_web, publish, validate_manifest},
+    paths::{create_dirs_within, create_fresh, mark_of_the_web, publish, validate_manifest},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +32,7 @@ pub enum Ctrl {
 pub const BAD_REPLY: &str = "Alıcıdan geçersiz yanıt.";
 pub const BAD_DATA: &str = "Göndericiden geçersiz veri.";
 pub const NO_SPACE: &str = "Yeterli disk alanı yok.";
+pub const BUSY: &str = "Bu dosya başka bir işlemde alınıyor.";
 const CHUNK: usize = 1 << 20;
 const HEADER: usize = 12;
 
@@ -154,7 +156,7 @@ enum Resume {
 
 fn resume_state(dest: &Path, part: &Path, done: &Path, entry: &Entry) -> Resume {
     if let Ok(rel) = std::fs::read_to_string(done) {
-        let fin = dest.join(rel.trim_end());
+        let fin = dest.join(&rel);
         if std::fs::symlink_metadata(&fin).is_ok_and(|m| m.is_file() && m.len() == entry.size) {
             return Resume::Done(fin);
         }
@@ -250,8 +252,10 @@ async fn recv_inner(
             continue;
         }
         let part = &parts[index];
+        let lock = staging.join(format!("{}.lock", keys[index]));
+        let _lock = lock_entry(&lock).map_err(|e| fail(conn, &e))?;
         let mut f = if offset == 0 {
-            tokio::fs::File::create(part).await?
+            tokio::fs::File::from_std(create_fresh(part)?)
         } else {
             let mut f = tokio::fs::OpenOptions::new().write(true).open(part).await?;
             f.seek(SeekFrom::Start(offset)).await?;
@@ -296,7 +300,7 @@ async fn recv_inner(
             create_dirs_within(&fin_dir, &rel_parent)?;
             let fin = publish(&part, &target)?;
             let rel = fin.strip_prefix(&fin_dir).unwrap_or(&fin);
-            std::fs::write(&done_path, rel.to_string_lossy().as_bytes())?;
+            create_fresh(&done_path)?.write_all(rel.to_string_lossy().as_bytes())?;
             Ok(fin)
         })
         .await?
@@ -312,6 +316,34 @@ async fn recv_inner(
     Ok(finals.into_iter().flatten().collect())
 }
 
+struct EntryLock {
+    path: PathBuf,
+    _file: std::fs::File,
+}
+
+impl Drop for EntryLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn lock_entry(path: &Path) -> Result<EntryLock, String> {
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    match f.try_lock() {
+        Ok(()) => Ok(EntryLock {
+            path: path.to_path_buf(),
+            _file: f,
+        }),
+        Err(std::fs::TryLockError::WouldBlock) => Err(BUSY.into()),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
 async fn ack(tx: &mut quinn::SendStream, index: usize, ok: bool) -> anyhow::Result<()> {
     write_big(
         tx,
@@ -321,4 +353,19 @@ async fn ack(tx: &mut quinn::SendStream, index: usize, ok: bool) -> anyhow::Resu
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_lock_is_exclusive() {
+        let p = std::env::temp_dir().join(format!("p2ps-lock-{}.lock", std::process::id()));
+        let held = lock_entry(&p).unwrap();
+        assert_eq!(lock_entry(&p).err().as_deref(), Some(BUSY));
+        drop(held);
+        assert!(!p.exists());
+        assert!(lock_entry(&p).is_ok());
+    }
 }

@@ -3,7 +3,6 @@
 	rotate 7
 	maxage 7
 	missingok
-	notifempty
 	copytruncate
 	compress
 }
