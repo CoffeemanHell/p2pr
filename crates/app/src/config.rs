@@ -37,16 +37,27 @@ pub fn save_to(path: &Path, s: &Settings) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("tmp");
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let mut f = opts.open(&tmp)?;
-    f.write_all(&postcard::to_stdvec(s)?)?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    let (tmp, mut f) = (0u32..)
+        .map(|n| path.with_extension(format!("tmp.{}.{n}", std::process::id())))
+        .find_map(|tmp| {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            match opts.open(&tmp) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                r => Some(r.map(|f| (tmp, f))),
+            }
+        })
+        .expect("unbounded search")?;
+    let written = f
+        .write_all(&postcard::to_stdvec(s)?)
+        .and_then(|()| f.sync_all())
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(written?)
 }
 
 pub fn rmem_hint() -> Option<&'static str> {
@@ -85,6 +96,30 @@ mod tests {
         }
         std::fs::write(&p, [0xff, 0xff, 0xff, 0x01, 0x02]).unwrap();
         assert_eq!(load_from(&p), Settings::default());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn concurrent_saves_never_publish_partial_files() {
+        let d = std::env::temp_dir().join(format!("p2ps-cfg2-{}", std::process::id()));
+        let p = d.join("settings.bin");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let p = p.clone();
+                std::thread::spawn(move || {
+                    let s = Settings {
+                        invite: Some(format!("p2ps1:{i}")),
+                        download_dir: None,
+                    };
+                    for _ in 0..50 {
+                        save_to(&p, &s).unwrap();
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().for_each(|h| h.join().unwrap());
+        assert!(load_from(&p).invite.is_some());
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

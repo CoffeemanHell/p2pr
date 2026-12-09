@@ -176,7 +176,11 @@ fn reload_tokens(state: &State) {
 
 fn authorize(tokens: &TokenStore, token: &[u8; 32], send: bool) -> Option<String> {
     let (name, role) = tokens.lookup(token)?;
-    let ok = if send { role.can_send() } else { role.can_recv() };
+    let ok = if send {
+        role.can_send()
+    } else {
+        role.can_recv()
+    };
     ok.then(|| name.to_string())
 }
 

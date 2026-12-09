@@ -10,6 +10,8 @@ use crate::net::{AppError, PeerInfo};
 
 pub const PUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// For the sender role, installs the peer listener on `ep` and removes it on return or cancellation;
+/// `ep` must not carry another server config.
 pub async fn establish(
     ep: &quinn::Endpoint,
     role: Role,
@@ -38,9 +40,8 @@ pub async fn establish(
             let mut sc = server_config(me, ALPN_PEER, Some(fp))?;
             sc.transport_config(Arc::new(peer_transport()));
             ep.set_server_config(Some(sc));
-            let r = tokio::time::timeout(PUNCH_TIMEOUT, accept(ep, &cc, &candidates)).await;
-            ep.set_server_config(None);
-            r
+            let _listener = Listener(ep);
+            tokio::time::timeout(PUNCH_TIMEOUT, accept(ep, &cc, &candidates)).await
         }
         Role::Receiver => {
             tokio::time::timeout(PUNCH_TIMEOUT, connect_any(ep, &cc, &candidates)).await
@@ -49,25 +50,36 @@ pub async fn establish(
     result.ok().flatten().ok_or(AppError::NoDirect)
 }
 
+struct Listener<'a>(&'a quinn::Endpoint);
+
+impl Drop for Listener<'_> {
+    fn drop(&mut self) {
+        self.0.set_server_config(None);
+    }
+}
+
 async fn accept(
     ep: &quinn::Endpoint,
     cc: &quinn::ClientConfig,
     candidates: &[SocketAddr],
 ) -> Option<quinn::Connection> {
     // Outgoing attempts only open our NAT toward the receiver; their result is irrelevant.
-    let punches: Vec<_> = candidates
+    let mut punches: FuturesUnordered<_> = candidates
         .iter()
         .filter_map(|a| ep.connect_with(cc.clone(), *a, "p2ps").ok())
-        .map(|c| tokio::spawn(async move { drop(c.await) }))
         .collect();
-    let conn = loop {
-        let inc = ep.accept().await?;
-        if let Ok(conn) = inc.await {
-            break conn;
+    let mut handshakes = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            inc = ep.accept() => handshakes.push(inc?.into_future()),
+            Some(r) = handshakes.next(), if !handshakes.is_empty() => {
+                if let Ok(conn) = r {
+                    return Some(conn);
+                }
+            }
+            Some(_) = punches.next(), if !punches.is_empty() => {}
         }
-    };
-    punches.iter().for_each(|p| p.abort());
-    Some(conn)
+    }
 }
 
 async fn connect_any(

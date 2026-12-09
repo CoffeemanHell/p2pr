@@ -2,12 +2,17 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
+use p2ps_proto::MAX_BIG;
+
 use crate::paths::{sanitize, validate_manifest};
+
+const CANCELLED: &str = "İptal edildi.";
 
 pub const MAX_ENTRIES: usize = 10_000;
 const HASH_CHUNK: usize = 16 << 20;
@@ -21,10 +26,14 @@ pub struct Entry {
 
 pub fn build_manifest(
     inputs: &[PathBuf],
+    cancel: &AtomicBool,
     progress: impl Fn(u64, u64),
 ) -> anyhow::Result<(Vec<Entry>, Vec<PathBuf>)> {
     let mut found = Vec::new();
     for input in inputs {
+        if cancel.load(Ordering::Relaxed) {
+            bail!(CANCELLED);
+        }
         let name = input
             .file_name()
             .and_then(|n| n.to_str())
@@ -39,12 +48,24 @@ pub fn build_manifest(
             bail!("Gönderilemeyen dosya adı: {rel}");
         }
     }
+    let bound: Vec<Entry> = found
+        .iter()
+        .map(|(rel, _, _)| Entry {
+            path: rel.clone(),
+            size: u64::MAX,
+            hash: [0xff; 32],
+        })
+        .collect();
+    // Upper bound of the framed manifest: worst-case varints plus the enum tag.
+    if postcard::to_allocvec(&bound)?.len() + 16 > MAX_BIG {
+        bail!("Dosya listesi çok büyük: daha az dosya veya daha kısa adlar seçin.");
+    }
     let total = found.iter().map(|(_, _, size)| size).sum();
     let mut done = 0;
     let mut entries = Vec::with_capacity(found.len());
     let mut sources = Vec::with_capacity(found.len());
     for (rel, path, _) in found {
-        let (hash, size) = hash_file(&path, |n| {
+        let (hash, size) = hash_file(&path, cancel, |n| {
             done += n;
             progress(done, total);
         })?;
@@ -82,6 +103,7 @@ fn collect(path: &Path, rel: String, out: &mut Vec<(String, PathBuf, u64)>) -> a
 
 pub(crate) fn hash_file(
     path: &Path,
+    cancel: &AtomicBool,
     mut progress: impl FnMut(u64),
 ) -> anyhow::Result<([u8; 32], u64)> {
     let mut f = fs::File::open(path).with_context(|| path.display().to_string())?;
@@ -89,6 +111,9 @@ pub(crate) fn hash_file(
     let mut buf = vec![0u8; HASH_CHUNK];
     let mut size = 0u64;
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            bail!(CANCELLED);
+        }
         let mut filled = 0;
         while filled < buf.len() {
             match f.read(&mut buf[filled..])? {

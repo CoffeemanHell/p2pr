@@ -218,7 +218,11 @@ async fn oversize_message_closes() {
     let mut c = Client::open(&env).await;
     c.send.write_all(&5000u16.to_be_bytes()).await.unwrap();
     c.send.write_all(&[0u8; 5000]).await.unwrap();
-    assert!(timeout(Duration::from_secs(6), c._conn.closed()).await.is_ok());
+    assert!(
+        timeout(Duration::from_secs(6), c._conn.closed())
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -245,7 +249,11 @@ async fn revoke_on_reload_drops_waiting_sender() {
     assert_eq!(s.recv().await.unwrap(), ServerMsg::Waiting);
     assert!(revoke_token(&env.tokens, "ali").unwrap());
     env.reload.reload();
-    assert!(timeout(Duration::from_secs(6), s._conn.closed()).await.is_ok());
+    assert!(
+        timeout(Duration::from_secs(6), s._conn.closed())
+            .await
+            .is_ok()
+    );
     let (_c, m) = Client::hello(&env, env.send_token).await;
     assert_eq!(m, ServerMsg::Error(ErrorCode::Denied));
 }
@@ -306,7 +314,11 @@ async fn replaced_token_drops_old_rooms() {
     assert!(revoke_token(&env.tokens, "ali").unwrap());
     add_token(&env.tokens, "ali", TokenRole::Send).unwrap();
     env.reload.reload();
-    assert!(timeout(Duration::from_secs(6), s._conn.closed()).await.is_ok());
+    assert!(
+        timeout(Duration::from_secs(6), s._conn.closed())
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]

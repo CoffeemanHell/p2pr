@@ -52,9 +52,9 @@ impl Args {
 
 fn valid_public(p: &str) -> bool {
     p.len() <= 255
-        && p
-            .rsplit_once(':')
-            .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok_and(|n| n > 0))
+        && p.rsplit_once(':').is_some_and(|(host, port)| {
+            !host.is_empty() && port.parse::<u16>().is_ok_and(|n| n > 0)
+        })
 }
 
 fn main() -> anyhow::Result<()> {

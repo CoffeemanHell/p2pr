@@ -135,7 +135,8 @@ mod tests {
         let mut room = [0u8; 32];
         room[..4].copy_from_slice(&id.to_be_bytes());
         let (tx, _rx) = oneshot::channel();
-        r.create(room, token, [0; 32], addr(), offer(), tx, now).map(|_| ())
+        r.create(room, token, [0; 32], addr(), offer(), tx, now)
+            .map(|_| ())
     }
 
     #[test]
@@ -143,7 +144,8 @@ mod tests {
         let mut r = Rooms::default();
         let t = Instant::now();
         let (tx, _rx) = oneshot::channel();
-        r.create([9; 32], "ali", [1; 32], addr(), offer(), tx, t).unwrap();
+        r.create([9; 32], "ali", [1; 32], addr(), offer(), tx, t)
+            .unwrap();
         let (p, _n) = r.join(&[9; 32], t).unwrap();
         assert_eq!(p.sender_token, "ali");
         assert_eq!(p.sender_offer, offer());
@@ -185,7 +187,8 @@ mod tests {
         let mut r = Rooms::default();
         let t = Instant::now();
         let (tx, _rx) = oneshot::channel();
-        r.create([9; 32], "ali", [1; 32], addr(), offer(), tx, t).unwrap();
+        r.create([9; 32], "ali", [1; 32], addr(), offer(), tx, t)
+            .unwrap();
         let later = t + Duration::from_secs(601);
         assert_eq!(r.expire(later), 1);
         assert!(r.join(&[9; 32], later).is_none());
@@ -197,7 +200,8 @@ mod tests {
         let mut r = Rooms::default();
         let t = Instant::now();
         let (tx, _rx) = oneshot::channel();
-        r.create([9; 32], "ali", [1; 32], addr(), offer(), tx, t).unwrap();
+        r.create([9; 32], "ali", [1; 32], addr(), offer(), tx, t)
+            .unwrap();
         assert!(r.join(&[9; 32], t + Duration::from_secs(601)).is_none());
     }
 
@@ -206,11 +210,15 @@ mod tests {
         let mut r = Rooms::default();
         let t = Instant::now();
         let (tx, _rx) = oneshot::channel();
-        let old = r.create([9; 32], "ali", [1; 32], addr(), offer(), tx, t).unwrap();
+        let old = r
+            .create([9; 32], "ali", [1; 32], addr(), offer(), tx, t)
+            .unwrap();
         let later = t + Duration::from_secs(601);
         r.expire(later);
         let (tx, _rx) = oneshot::channel();
-        let new = r.create([9; 32], "ali", [1; 32], addr(), offer(), tx, later).unwrap();
+        let new = r
+            .create([9; 32], "ali", [1; 32], addr(), offer(), tx, later)
+            .unwrap();
         r.cancel(&[9; 32], old);
         assert_eq!(r.len(), 1);
         r.cancel(&[9; 32], new);
@@ -224,8 +232,16 @@ mod tests {
         r.create([9; 32], "ali", [1; 32], addr(), offer(), tx, Instant::now())
             .unwrap();
         let (tx2, _rx2) = oneshot::channel();
-        r.create([8; 32], "ali", [2; 32], addr(), offer(), tx2, Instant::now())
-            .unwrap();
+        r.create(
+            [8; 32],
+            "ali",
+            [2; 32],
+            addr(),
+            offer(),
+            tx2,
+            Instant::now(),
+        )
+        .unwrap();
         assert_eq!(r.retain_owners(|o| *o != [1; 32]), 1);
         assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
         assert_eq!(r.len(), 1);

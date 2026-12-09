@@ -8,7 +8,11 @@ pub mod ui;
 
 use std::{
     path::PathBuf,
-    sync::{Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -33,6 +37,15 @@ pub enum Event {
     Transfer(Progress),
     Done(Vec<PathBuf>),
     Failed(String),
+}
+
+/// Sets the flag when dropped, so blocking work stops once its async owner is aborted.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 struct Throttle(Mutex<Option<Instant>>);
@@ -88,8 +101,10 @@ async fn send_inner(
 ) -> Result<(), AppError> {
     let pev = ev.clone();
     let throttle = Throttle::new();
+    let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
+    let flag = cancel.0.clone();
     let (entries, sources) = tokio::task::spawn_blocking(move || {
-        build_manifest(&inputs, |done, total| {
+        build_manifest(&inputs, &flag, |done, total| {
             if throttle.ready(done, total) {
                 let _ = pev.send(Event::Preparing { done, total });
             }

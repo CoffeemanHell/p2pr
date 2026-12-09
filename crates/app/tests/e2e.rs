@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -17,16 +17,33 @@ pub struct Net {
     pub send_invite: Invite,
     pub recv_invite: Invite,
     _reload: p2ps_server::ReloadHandle,
+    _dir: TempDir,
 }
 
-pub fn tempdir() -> PathBuf {
+pub struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn tempdir() -> TempDir {
     let d = std::env::temp_dir().join(format!("p2ps-e2e-{}", to_hex(&RoomSecret::random().0)));
     std::fs::create_dir_all(&d).unwrap();
-    d
+    TempDir(d)
 }
 
 pub async fn net() -> Net {
-    let d = tempdir();
+    let dir = tempdir();
+    let d = dir.to_path_buf();
     let tokens = d.join("tokens");
     let st = add_token(&tokens, "ali", TokenRole::Send).unwrap();
     let rt = add_token(&tokens, "veli", TokenRole::Recv).unwrap();
@@ -50,6 +67,7 @@ pub async fn net() -> Net {
             token: rt,
         },
         _reload: reload,
+        _dir: dir,
     }
 }
 
@@ -177,7 +195,10 @@ mod transfer {
         time::Duration,
     };
 
-    use p2ps::{Ctrl, Entry, Event, Progress, receive, recv_files, send, send_files};
+    use p2ps::{
+        Ctrl, Entry, Event, Progress, receive, recv_files, send, send_files,
+        transfer::{STAGING_DIR, staging_key},
+    };
     use p2ps_proto::{
         ALPN_PEER, Identity, client_config, peer_transport, read_big, server_config, write_big,
     };
@@ -283,9 +304,10 @@ mod transfer {
         assert_eq!(std::fs::read(dest.join("tek.txt")).unwrap(), b"tek");
         let leftovers: Vec<_> = walk(&dest)
             .into_iter()
-            .filter(|p| p.to_string_lossy().contains(".p2ps-"))
+            .filter(|p| p.to_string_lossy().contains(".p2ps"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+        assert!(!dest.join(STAGING_DIR).exists());
     }
 
     fn walk(d: &Path) -> Vec<PathBuf> {
@@ -331,9 +353,9 @@ mod transfer {
         r.receiver.abort();
         r.sender.abort();
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let part = std::fs::metadata(dest.join("v.bin.p2ps-part"))
-            .unwrap()
-            .len();
+        let parts = walk(&dest.join(STAGING_DIR));
+        assert_eq!(parts.len(), 1, "{parts:?}");
+        let part = std::fs::metadata(&parts[0]).unwrap().len();
         assert!(part > 0 && part < size, "{part}");
         let (r2, _n2) = start(vec![src.join("v.bin")], &dest).await;
         let Event::Transfer(first) = wait_for(&r2.rrx, |e| matches!(e, Event::Transfer(_))).await
@@ -350,7 +372,7 @@ mod transfer {
         let src = tempdir();
         let dest = tempdir();
         let size = 5u64 << 30;
-        let f = std::fs::File::create(src.join("z.img")).unwrap();
+        let f = sparse_file(&src.join("z.img"));
         f.set_len(size).unwrap();
         let mut h = blake3::Hasher::new();
         let zeros = vec![0u8; 16 << 20];
@@ -358,10 +380,14 @@ mod transfer {
             h.update_rayon(&zeros);
         }
         let hash = *h.finalize().as_bytes();
-        let part = std::fs::File::create(dest.join("z.img.p2ps-part")).unwrap();
+        let key = staging_key(&Entry {
+            path: "z.img".into(),
+            size,
+            hash,
+        });
+        std::fs::create_dir_all(dest.join(STAGING_DIR)).unwrap();
+        let part = sparse_file(&dest.join(STAGING_DIR).join(format!("{key}.part")));
         part.set_len(size - (1 << 20)).unwrap();
-        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-        std::fs::write(dest.join("z.img.p2ps-meta"), hex).unwrap();
         let (r, _n) = start(vec![src.join("z.img")], &dest).await;
         let Event::Transfer(first) = wait_for(&r.rrx, |e| matches!(e, Event::Transfer(_))).await
         else {
@@ -376,6 +402,57 @@ mod transfer {
         );
         assert!(matches!(final_event(&r.rrx).await, Event::Done(_)));
         assert_eq!(std::fs::metadata(dest.join("z.img")).unwrap().len(), size);
+    }
+
+    fn sparse_file(p: &Path) -> std::fs::File {
+        let f = std::fs::File::create(p).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("fsutil")
+                .args(["sparse", "setflag"])
+                .arg(p)
+                .status()
+                .unwrap()
+                .success()
+        );
+        f
+    }
+
+    #[tokio::test]
+    async fn completed_files_are_not_sent_twice() {
+        let src = tempdir();
+        let dest = tempdir();
+        std::fs::write(src.join("a.txt"), b"ilk").unwrap();
+        std::fs::write(src.join("b.txt"), b"ikinci").unwrap();
+        std::fs::write(dest.join("a.txt"), b"ilk").unwrap();
+        let key = staging_key(&Entry {
+            path: "a.txt".into(),
+            size: 3,
+            hash: *blake3::hash(b"ilk").as_bytes(),
+        });
+        std::fs::create_dir_all(dest.join(STAGING_DIR)).unwrap();
+        std::fs::write(dest.join(STAGING_DIR).join(format!("{key}.done")), "a.txt").unwrap();
+        let (_, r) = run(vec![src.join("a.txt"), src.join("b.txt")], &dest).await;
+        assert_eq!(r, Event::Done(vec![dest.join("a.txt"), dest.join("b.txt")]));
+        assert!(!dest.join("a (1).txt").exists());
+        assert!(!dest.join(STAGING_DIR).exists());
+    }
+
+    #[tokio::test]
+    async fn staging_names_do_not_alias_user_files() {
+        let src = tempdir();
+        let dest = tempdir();
+        std::fs::write(src.join("x.txt"), b"yeni").unwrap();
+        std::fs::write(dest.join("x.txt.p2ps-part"), b"kullanici").unwrap();
+        let long = "n".repeat(240);
+        std::fs::write(src.join(&long), b"uzun").unwrap();
+        let (_, r) = run(vec![src.join("x.txt"), src.join(&long)], &dest).await;
+        assert!(matches!(r, Event::Done(_)), "{r:?}");
+        assert_eq!(
+            std::fs::read(dest.join("x.txt.p2ps-part")).unwrap(),
+            b"kullanici"
+        );
+        assert_eq!(std::fs::read(dest.join(&long)).unwrap(), b"uzun");
     }
 
     #[tokio::test]
@@ -397,7 +474,8 @@ mod transfer {
     async fn bad_code_fails() {
         let n = net().await;
         let (tx, rx) = mpsc::channel();
-        receive(n.recv_invite.clone(), "ABC".into(), tempdir(), tx).await;
+        let dest = tempdir();
+        receive(n.recv_invite.clone(), "ABC".into(), dest.to_path_buf(), tx).await;
         assert_eq!(
             final_event(&rx).await,
             Event::Failed("Kod geçersiz veya süresi dolmuş.".into())
@@ -460,7 +538,7 @@ mod transfer {
         }];
         let (res, _) = tokio::join!(recv_files(&r, &dest, |_| {}), raw_sender(&s, bad));
         assert!(res.is_err());
-        assert!(!base.join("x").exists() && !base.join("x.p2ps-part").exists());
+        assert!(!base.join("x").exists() && !base.join(STAGING_DIR).exists());
     }
 
     #[tokio::test]

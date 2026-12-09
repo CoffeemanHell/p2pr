@@ -92,11 +92,19 @@ impl Job {
 }
 
 enum Screen {
-    Setup { input: String, error: bool },
+    Setup {
+        input: String,
+        error: Option<String>,
+    },
     Home,
-    Receive { code: String },
+    Receive {
+        code: String,
+    },
     Job(Job),
-    Settings { input: String, error: bool },
+    Settings {
+        input: String,
+        error: Option<String>,
+    },
 }
 
 pub struct App {
@@ -114,7 +122,7 @@ impl App {
             Some(_) => Screen::Home,
             None => Screen::Setup {
                 input: String::new(),
-                error: false,
+                error: None,
             },
         };
         Ok(Self {
@@ -177,14 +185,22 @@ impl App {
         });
     }
 
-    fn save_invite(&mut self, input: &str) -> bool {
+    fn save_invite(&mut self, input: &str) -> Result<(), String> {
         let trimmed = input.trim();
         if Invite::decode(trimmed).is_none() {
-            return false;
+            return Err("Davet geçersiz.".into());
         }
-        self.settings.invite = Some(trimmed.to_string());
-        let _ = config::save(&self.settings);
-        true
+        let old = self.settings.invite.replace(trimmed.to_string());
+        config::save(&self.settings).map_err(|e| {
+            self.settings.invite = old;
+            save_failed(&e)
+        })
+    }
+
+    fn show_error(&mut self, e: String) {
+        if let Screen::Setup { error, .. } | Screen::Settings { error, .. } = &mut self.screen {
+            *error = Some(e);
+        }
     }
 }
 
@@ -199,26 +215,24 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
             let next = match &mut self.screen {
-                Screen::Setup { input, error } => setup(ui, input, *error),
+                Screen::Setup { input, error } => setup(ui, input, error.as_deref()),
                 Screen::Home => home(ui, self.hint),
                 Screen::Receive { code } => receive(ui, code),
                 Screen::Job(job) => job_view(ui, job),
-                Screen::Settings { input, error } => {
-                    settings(ui, input, *error, &self.settings, self.source.as_deref())
-                }
+                Screen::Settings { input, error } => settings(
+                    ui,
+                    input,
+                    error.as_deref(),
+                    &self.settings,
+                    self.source.as_deref(),
+                ),
             };
             match next {
                 Action::None => {}
-                Action::SaveInvite(s) => {
-                    let ok = self.save_invite(&s);
-                    match &mut self.screen {
-                        Screen::Setup { error, .. } | Screen::Settings { error, .. } if !ok => {
-                            *error = true
-                        }
-                        _ if ok => self.screen = Screen::Home,
-                        _ => {}
-                    }
-                }
+                Action::SaveInvite(s) => match self.save_invite(&s) {
+                    Ok(()) => self.screen = Screen::Home,
+                    Err(e) => self.show_error(e),
+                },
                 Action::PickFiles => {
                     if let Some(files) = rfd::FileDialog::new().pick_files() {
                         self.start_send(&ctx, files);
@@ -245,7 +259,7 @@ impl eframe::App for App {
                 Action::OpenSettings => {
                     self.screen = Screen::Settings {
                         input: self.settings.invite.clone().unwrap_or_default(),
-                        error: false,
+                        error: None,
                     }
                 }
                 Action::PickDownloadDir => {
@@ -253,8 +267,11 @@ impl eframe::App for App {
                         .set_directory(self.download_dir())
                         .pick_folder()
                     {
-                        self.settings.download_dir = Some(dir);
-                        let _ = config::save(&self.settings);
+                        let old = self.settings.download_dir.replace(dir);
+                        if let Err(e) = config::save(&self.settings) {
+                            self.settings.download_dir = old;
+                            self.show_error(save_failed(&e));
+                        }
                     }
                 }
             }
@@ -275,19 +292,23 @@ enum Action {
     PickDownloadDir,
 }
 
+fn save_failed(e: &anyhow::Error) -> String {
+    format!("Ayarlar kaydedilemedi: {e:#}")
+}
+
 fn error_text(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).color(Color32::from_rgb(0xd0, 0x40, 0x40)));
 }
 
-fn setup(ui: &mut egui::Ui, input: &mut String, error: bool) -> Action {
+fn setup(ui: &mut egui::Ui, input: &mut String, error: Option<&str>) -> Action {
     ui.heading("Davet");
     ui.add(
         egui::TextEdit::singleline(input)
             .hint_text("Daveti yapıştır")
             .desired_width(f32::INFINITY),
     );
-    if error {
-        error_text(ui, "Davet geçersiz.");
+    if let Some(e) = error {
+        error_text(ui, e);
     }
     if ui.button("Kaydet").clicked() {
         Action::SaveInvite(input.clone())
@@ -398,12 +419,14 @@ fn job_view(ui: &mut egui::Ui, job: &Job) -> Action {
             .size(18.0),
         );
         if job.role == Role::Receive {
-            for p in paths.iter().take(20) {
-                ui.label(p.display().to_string());
-            }
-            if paths.len() > 20 {
-                ui.label(format!("… ve {} dosya daha", paths.len() - 20));
-            }
+            egui::ScrollArea::vertical()
+                .max_height(ui.available_height() - 60.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for p in paths {
+                        ui.label(p.display().to_string());
+                    }
+                });
         }
     } else if let Some(p) = job.progress {
         let frac = if p.total == 0 {
@@ -455,7 +478,7 @@ fn job_view(ui: &mut egui::Ui, job: &Job) -> Action {
 fn settings(
     ui: &mut egui::Ui,
     input: &mut String,
-    error: bool,
+    error: Option<&str>,
     s: &Settings,
     source: Option<&str>,
 ) -> Action {
@@ -463,8 +486,8 @@ fn settings(
     ui.heading("Ayarlar");
     ui.label("Davet");
     ui.add(egui::TextEdit::singleline(input).desired_width(f32::INFINITY));
-    if error {
-        error_text(ui, "Davet geçersiz.");
+    if let Some(e) = error {
+        error_text(ui, e);
     }
     ui.horizontal(|ui| {
         if ui.button("Kaydet").clicked() {

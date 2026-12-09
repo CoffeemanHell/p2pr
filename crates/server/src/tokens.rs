@@ -125,7 +125,9 @@ pub fn lock_file(path: &Path) -> anyhow::Result<fs::File> {
     opts.write(true).create(true).truncate(false);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let f = opts.open(lock).with_context(|| lock.display().to_string())?;
+    let f = opts
+        .open(lock)
+        .with_context(|| lock.display().to_string())?;
     f.lock().with_context(|| lock.display().to_string())?;
     Ok(f)
 }
@@ -217,7 +219,9 @@ mod tests {
         let handles: Vec<_> = (0..8)
             .map(|i| {
                 let p = p.clone();
-                std::thread::spawn(move || add_token(&p, &format!("t{i}"), TokenRole::Both).unwrap())
+                std::thread::spawn(move || {
+                    add_token(&p, &format!("t{i}"), TokenRole::Both).unwrap()
+                })
             })
             .collect();
         let tokens: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();

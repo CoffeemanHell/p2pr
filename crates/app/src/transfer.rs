@@ -1,7 +1,7 @@
 use std::{
-    ffi::OsString,
     io::SeekFrom,
     path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
     time::Duration,
 };
 
@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::{
     manifest::{Entry, hash_file},
-    paths::{mark_of_the_web, unique_path, validate_manifest},
+    paths::{create_dirs_within, mark_of_the_web, publish, validate_manifest},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +76,9 @@ async fn send_inner(
     sources: &[PathBuf],
     progress: impl Fn(Progress),
 ) -> anyhow::Result<()> {
+    if entries.len() != sources.len() {
+        bail!("entries and sources differ in length");
+    }
     let (mut ctl_tx, mut ctl_rx) = conn.open_bi().await?;
     write_big(&mut ctl_tx, &Ctrl::Manifest(entries.to_vec())).await?;
     let offsets = match read_big(&mut ctl_rx).await? {
@@ -129,22 +132,43 @@ async fn send_inner(
     Ok(())
 }
 
-fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
-    let mut s = OsString::from(p.as_os_str());
-    s.push(suffix);
-    PathBuf::from(s)
+pub const STAGING_DIR: &str = ".p2ps";
+
+/// Short, fixed-length staging name bound to both the path and the expected content.
+pub fn staging_key(entry: &Entry) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(entry.path.as_bytes());
+    h.update(&[0]);
+    h.update(&entry.hash);
+    hex(&h.finalize().as_bytes()[..16])
 }
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn resume_offset(part: &Path, meta: &Path, entry: &Entry) -> u64 {
-    let meta_ok = std::fs::read_to_string(meta).is_ok_and(|m| m.trim() == hex(&entry.hash));
-    match std::fs::metadata(part) {
-        Ok(m) if meta_ok && m.len() <= entry.size => m.len(),
-        _ => 0,
+enum Resume {
+    Offset(u64),
+    Done(PathBuf),
+}
+
+fn resume_state(dest: &Path, part: &Path, done: &Path, entry: &Entry) -> Resume {
+    if let Ok(rel) = std::fs::read_to_string(done) {
+        let fin = dest.join(rel.trim_end());
+        if std::fs::symlink_metadata(&fin).is_ok_and(|m| m.is_file() && m.len() == entry.size) {
+            return Resume::Done(fin);
+        }
     }
+    match std::fs::symlink_metadata(part) {
+        Ok(m) if m.is_file() && m.len() <= entry.size => Resume::Offset(m.len()),
+        _ => Resume::Offset(0),
+    }
+}
+
+fn staging_dir(dest: &Path) -> anyhow::Result<PathBuf> {
+    crate::paths::create_dirs_within(dest, Path::new(STAGING_DIR))
+        .with_context(|| dest.join(STAGING_DIR).display().to_string())?;
+    Ok(dest.join(STAGING_DIR))
 }
 
 pub async fn recv_files(
@@ -174,19 +198,28 @@ async fn recv_inner(
     let Ok((rels, total)) = validate_manifest(&entries) else {
         return Err(fail(conn, BAD_DATA));
     };
-    let targets: Vec<PathBuf> = rels.iter().map(|r| dest.join(r)).collect();
-    let parts: Vec<PathBuf> = targets
+    let staging = staging_dir(dest)?;
+    let keys: Vec<String> = entries.iter().map(staging_key).collect();
+    let parts: Vec<PathBuf> = keys
         .iter()
-        .map(|t| with_suffix(t, ".p2ps-part"))
+        .map(|k| staging.join(format!("{k}.part")))
         .collect();
-    let metas: Vec<PathBuf> = targets
+    let dones: Vec<PathBuf> = keys
         .iter()
-        .map(|t| with_suffix(t, ".p2ps-meta"))
+        .map(|k| staging.join(format!("{k}.done")))
         .collect();
-    let offsets: Vec<u64> = entries
+    let resume: Vec<Resume> = entries
         .iter()
         .enumerate()
-        .map(|(i, e)| resume_offset(&parts[i], &metas[i], e))
+        .map(|(i, e)| resume_state(dest, &parts[i], &dones[i], e))
+        .collect();
+    let offsets: Vec<u64> = resume
+        .iter()
+        .zip(&entries)
+        .map(|(r, e)| match r {
+            Resume::Offset(o) => *o,
+            Resume::Done(_) => e.size,
+        })
         .collect();
     let mut done: u64 = offsets.iter().sum();
     let free = fs4::available_space(dest).with_context(|| dest.display().to_string())?;
@@ -208,12 +241,16 @@ async fn recv_inner(
             return Err(fail(conn, BAD_DATA));
         }
         let entry = &entries[index];
-        let (part, meta) = (&parts[index], &metas[index]);
-        if let Some(parent) = part.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+        if let Resume::Done(fin) = &resume[index] {
+            if s.read_chunk(1, true).await?.is_some() {
+                return Err(fail(conn, BAD_DATA));
+            }
+            finals[index] = Some(fin.clone());
+            ack(&mut ctl_tx, index, true).await?;
+            continue;
         }
+        let part = &parts[index];
         let mut f = if offset == 0 {
-            tokio::fs::write(meta, hex(&entry.hash)).await?;
             tokio::fs::File::create(part).await?
         } else {
             let mut f = tokio::fs::OpenOptions::new().write(true).open(part).await?;
@@ -236,34 +273,52 @@ async fn recv_inner(
             return Err(fail(conn, BAD_DATA));
         }
         let p = part.clone();
-        let (hash, _) = tokio::task::spawn_blocking(move || hash_file(&p, |_| {})).await??;
+        let (hash, _) =
+            tokio::task::spawn_blocking(move || hash_file(&p, &AtomicBool::new(false), |_| {}))
+                .await??;
         if blake3::Hash::from(hash) != blake3::Hash::from(entry.hash) {
             let _ = tokio::fs::remove_file(part).await;
-            let _ = tokio::fs::remove_file(meta).await;
-            let _ = write_big(
-                &mut ctl_tx,
-                &Ctrl::Ack {
-                    index: index as u32,
-                    ok: false,
-                },
-            )
-            .await;
+            let _ = ack(&mut ctl_tx, index, false).await;
             return Err(fail(conn, &not_verified(&entry.path)));
         }
-        let target = unique_path(&targets[index]);
-        tokio::fs::rename(part, &target).await?;
-        let _ = tokio::fs::remove_file(meta).await;
-        mark_of_the_web(&target)?;
-        write_big(
-            &mut ctl_tx,
-            &Ctrl::Ack {
-                index: index as u32,
-                ok: true,
-            },
-        )
-        .await?;
-        finals[index] = Some(target);
+        if let Err(e) = mark_of_the_web(part) {
+            tracing::warn!("Zone.Identifier: {e}");
+        }
+        let rel = &rels[index];
+        let (part, fin_dir, target, done_path) = (
+            part.clone(),
+            dest.to_path_buf(),
+            dest.join(rel),
+            dones[index].clone(),
+        );
+        let rel_parent = rel.parent().map(Path::to_path_buf).unwrap_or_default();
+        let fin = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+            create_dirs_within(&fin_dir, &rel_parent)?;
+            let fin = publish(&part, &target)?;
+            let rel = fin.strip_prefix(&fin_dir).unwrap_or(&fin);
+            std::fs::write(&done_path, rel.to_string_lossy().as_bytes())?;
+            Ok(fin)
+        })
+        .await?
+        .map_err(|e| fail(conn, &format!("{e:#}")))?;
+        ack(&mut ctl_tx, index, true).await?;
+        finals[index] = Some(fin);
     }
     let _ = ctl_tx.finish();
+    for d in &dones {
+        let _ = std::fs::remove_file(d);
+    }
+    let _ = std::fs::remove_dir(&staging);
     Ok(finals.into_iter().flatten().collect())
+}
+
+async fn ack(tx: &mut quinn::SendStream, index: usize, ok: bool) -> anyhow::Result<()> {
+    write_big(
+        tx,
+        &Ctrl::Ack {
+            index: index as u32,
+            ok,
+        },
+    )
+    .await
 }

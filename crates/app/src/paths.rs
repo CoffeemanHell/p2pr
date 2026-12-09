@@ -5,7 +5,11 @@ use std::{
 
 use crate::manifest::{Entry, MAX_ENTRIES};
 
-const RESERVED: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+const RESERVED: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
+pub const MAX_PATH_BYTES: usize = 4096;
+pub const MAX_DEPTH: usize = 64;
+// Leaves room for the " (n)" suffix added on name conflicts.
+const MAX_COMPONENT_BYTES: usize = 240;
 
 fn spoofing(c: char) -> bool {
     matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}'..='\u{200F}' | '\u{FEFF}')
@@ -20,26 +24,36 @@ fn reserved(component: &str) -> bool {
     if RESERVED.contains(&stem.as_str()) {
         return true;
     }
-    let b = stem.as_bytes();
-    b.len() == 4
-        && (stem.starts_with("COM") || stem.starts_with("LPT"))
-        && (b'1'..=b'9').contains(&b[3])
+    let Some(n) = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+    else {
+        return false;
+    };
+    let mut chars = n.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some('0'..='9' | '\u{B9}' | '\u{B2}' | '\u{B3}'), None)
+    )
 }
 
 fn valid_component(c: &str) -> bool {
     !c.is_empty()
-        && c.len() <= 255
+        && c.len() <= MAX_COMPONENT_BYTES
         && c != "."
         && c != ".."
         && !c.ends_with('.')
         && !c.ends_with(' ')
         && !c
             .chars()
-            .any(|ch| ch == '\\' || ch == ':' || ch.is_control() || spoofing(ch))
+            .any(|ch| r#"\:<>"|?*"#.contains(ch) || ch.is_control() || spoofing(ch))
         && !reserved(c)
 }
 
 pub fn sanitize(rel: &str) -> Option<PathBuf> {
+    if rel.len() > MAX_PATH_BYTES || rel.split('/').count() > MAX_DEPTH {
+        return None;
+    }
     let mut out = PathBuf::new();
     for c in rel.split('/') {
         if !valid_component(c) {
@@ -61,6 +75,9 @@ pub fn validate_manifest(entries: &[Entry]) -> Result<(Vec<PathBuf>, u64), &'sta
     for e in entries {
         paths.push(sanitize(&e.path).ok_or("invalid path")?);
         let lower = e.path.to_lowercase();
+        if lower.split('/').next() == Some(crate::transfer::STAGING_DIR) {
+            return Err("reserved path");
+        }
         if !files.insert(lower.clone()) {
             return Err("duplicate path");
         }
@@ -90,8 +107,12 @@ pub fn mark_of_the_web(_p: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn taken(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok()
+}
+
 pub fn unique_path(p: &Path) -> PathBuf {
-    if !p.exists() {
+    if !taken(p) {
         return p.to_path_buf();
     }
     let stem = p
@@ -104,8 +125,58 @@ pub fn unique_path(p: &Path) -> PathBuf {
         .unwrap_or_default();
     (1u64..)
         .map(|n| p.with_file_name(format!("{stem} ({n}){ext}")))
-        .find(|c| !c.exists())
+        .find(|c| !taken(c))
         .expect("unbounded search")
+}
+
+/// Creates `rel` under `base`, refusing any existing component that is not a real directory.
+pub fn create_dirs_within(base: &Path, rel: &Path) -> std::io::Result<()> {
+    let mut cur = base.to_path_buf();
+    for c in rel.components() {
+        cur.push(c);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => {
+                return Err(std::io::Error::other(format!(
+                    "not a directory: {}",
+                    cur.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !std::fs::symlink_metadata(&cur)?.is_dir() {
+                        return Err(std::io::Error::other(format!(
+                            "not a directory: {}",
+                            cur.display()
+                        )));
+                    }
+                }
+                Err(e) => return Err(e),
+            },
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Moves `from` to a free name derived from `target` without replacing an existing file.
+pub fn publish(from: &Path, target: &Path) -> std::io::Result<PathBuf> {
+    loop {
+        let cand = unique_path(target);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&cand)
+        {
+            Ok(_) => {
+                std::fs::rename(from, &cand)?;
+                return Ok(cand);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -137,6 +208,14 @@ mod tests {
             "",
             "a//b",
             "./a",
+            "report?.txt",
+            "a<b",
+            "a|b",
+            "a*b",
+            "a\"b",
+            "COM0",
+            "lpt\u{B9}.txt",
+            "CONIN$",
         ] {
             assert!(sanitize(bad).is_none(), "{bad:?}");
         }
@@ -172,6 +251,7 @@ mod tests {
         assert!(validate_manifest(&[e("x/y"), e("x")]).is_err());
         assert!(validate_manifest(&[e("x/a"), e("x/b")]).is_ok());
         assert!(validate_manifest(&[e("../a")]).is_err());
+        assert!(validate_manifest(&[e(".P2PS/x")]).is_err());
     }
 
     #[test]
@@ -184,6 +264,18 @@ mod tests {
         assert!(validate_manifest(&[big, e("b")]).is_err());
         let (paths, total) = validate_manifest(&[e("a"), e("d/b")]).unwrap();
         assert_eq!((paths.len(), total), (2, 2));
+    }
+
+    #[test]
+    fn long_or_deep_paths_rejected() {
+        let deep = vec!["a"; MAX_DEPTH + 1].join("/");
+        assert!(sanitize(&deep).is_none());
+        assert!(sanitize(&vec!["a"; MAX_DEPTH].join("/")).is_some());
+        let long = vec!["b".repeat(200); 21].join("/");
+        assert!(long.len() > MAX_PATH_BYTES && sanitize(&long).is_none());
+        assert!(sanitize(&"c".repeat(MAX_COMPONENT_BYTES + 1)).is_none());
+        let huge = vec!["a"; 500_000].join("/");
+        assert!(validate_manifest(&[e(&huge)]).is_err());
     }
 
     #[test]
@@ -204,6 +296,36 @@ mod tests {
         assert_eq!(unique_path(&p), d.join("a (2).txt"));
         std::fs::create_dir_all(d.join("klasör")).unwrap();
         assert_eq!(unique_path(&d.join("klasör")), d.join("klasör (1)"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn publish_picks_free_name() {
+        let d = std::env::temp_dir().join(format!("p2ps-pub-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (src, dst) = (d.join("src"), d.join("a.txt"));
+        std::fs::write(&dst, "old").unwrap();
+        std::fs::write(&src, "new").unwrap();
+        let got = publish(&src, &dst).unwrap();
+        assert_eq!(got, d.join("a (1).txt"));
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&got).unwrap(), "new");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dirs_refuse_symlinked_parent() {
+        let d = std::env::temp_dir().join(format!("p2ps-sym-{}", std::process::id()));
+        let outside = d.join("outside");
+        let base = d.join("base");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        std::os::unix::fs::symlink(&outside, base.join("link")).unwrap();
+        assert!(create_dirs_within(&base, Path::new("link/x")).is_err());
+        assert!(!outside.join("x").exists());
+        create_dirs_within(&base, Path::new("ok/x")).unwrap();
+        assert!(base.join("ok/x").is_dir());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
