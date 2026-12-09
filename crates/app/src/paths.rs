@@ -189,17 +189,57 @@ pub fn publish(from: &Path, target: &Path) -> std::io::Result<PathBuf> {
 
 /// Copies `src` into `dst`, which must not exist yet; the file written is the one created here.
 fn copy_new(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let mut input = std::fs::File::open(src)?;
+    fill_new(&mut std::fs::File::open(src)?, src, dst)
+}
+
+fn fill_new(input: &mut impl std::io::Read, src: &Path, dst: &Path) -> std::io::Result<()> {
     let mut out = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(dst)?;
-    std::io::copy(&mut input, &mut out)
-        .map(drop)
-        // shortcut: cleanup removes by path, so a file swapped in during the copy could go; check identity if that matters.
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(dst);
-        })
+    let r = copy_mark(src, dst).and_then(|()| std::io::copy(input, &mut out).map(drop));
+    if r.is_err() {
+        remove_if_same(&out, dst);
+    }
+    r
+}
+
+/// Removes `p` only while it is still the file behind `f`.
+fn remove_if_same(f: &std::fs::File, p: &Path) {
+    if let (Ok(a), Ok(b)) = (f.metadata(), std::fs::symlink_metadata(p))
+        && same_file(&a, &b)
+    {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(windows)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    a.creation_time() == b.creation_time() && a.file_size() == b.file_size()
+}
+
+#[cfg(windows)]
+fn copy_mark(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let stream = |p: &Path| format!("{}:Zone.Identifier", p.display());
+    match std::fs::read(stream(src)) {
+        Ok(mark) => match std::fs::write(stream(dst), mark) {
+            Err(e) if streams_unsupported(&e) => Ok(()),
+            r => r,
+        },
+        Err(_) => Ok(()),
+    }
+}
+
+#[cfg(not(windows))]
+fn copy_mark(_src: &Path, _dst: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Creates `p` as a new regular file, removing whatever entry (a symlink included) was there.
@@ -230,6 +270,47 @@ mod tests {
         std::fs::remove_file(&dst).unwrap();
         copy_new(&src, &dst).unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    struct Failing<'a>(Option<&'a Path>);
+
+    impl std::io::Read for Failing<'_> {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(p) = self.0 {
+                std::fs::remove_file(p)?;
+                std::fs::write(p, b"other")?;
+            }
+            Err(std::io::Error::other("copy failed"))
+        }
+    }
+
+    #[test]
+    fn failed_copy_removes_only_its_own_file() {
+        let dir = std::env::temp_dir().join(format!("p2ps-fill-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        assert!(fill_new(&mut Failing(None), &src, &dst).is_err());
+        assert!(!dst.exists());
+        #[cfg(unix)]
+        {
+            assert!(fill_new(&mut Failing(Some(&dst)), &src, &dst).is_err());
+            assert_eq!(std::fs::read(&dst).unwrap(), b"other");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copy_keeps_the_mark() {
+        let dir = std::env::temp_dir().join(format!("p2ps-copymark-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        std::fs::write(&src, b"x").unwrap();
+        mark_of_the_web(&src).unwrap();
+        copy_new(&src, &dst).unwrap();
+        let mark = std::fs::read_to_string(format!("{}:Zone.Identifier", dst.display())).unwrap();
+        assert!(mark.contains("ZoneId=3"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
