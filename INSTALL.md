@@ -17,6 +17,7 @@ sudo useradd --system --home-dir /var/lib/p2ps --shell /usr/sbin/nologin p2ps
 sudo install -d -o p2ps -g p2ps -m 0700 /etc/p2ps /var/lib/p2ps
 sudo install -m 0644 deploy/p2ps.service /etc/systemd/system/
 sudo install -m 0644 deploy/logrotate-p2ps /etc/logrotate.d/p2ps
+sudo install -m 0644 deploy/tmpfiles-p2ps.conf /etc/tmpfiles.d/p2ps.conf
 sudo systemctl enable --now p2ps
 ```
 

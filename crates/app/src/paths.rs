@@ -166,12 +166,8 @@ pub fn publish(from: &Path, target: &Path) -> std::io::Result<PathBuf> {
         let cand = unique_path(target);
         let placed = match place(from, &cand) {
             Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-                let tmp = cand.with_file_name(format!(
-                    ".{}.p2ps-tmp",
-                    cand.file_name().unwrap_or_default().to_string_lossy()
-                ));
-                let r = create_fresh(&tmp)
-                    .and_then(|mut out| std::io::copy(&mut std::fs::File::open(from)?, &mut out))
+                let (tmp, mut out) = create_temp(&cand)?;
+                let r = std::io::copy(&mut std::fs::File::open(from)?, &mut out)
                     .and_then(|_| place(&tmp, &cand));
                 let _ = std::fs::remove_file(&tmp);
                 r
@@ -209,6 +205,24 @@ fn place(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 /// Creates `p` as a new regular file, removing whatever entry (a symlink included) was there.
+/// Creates a new hidden file next to `near`, never touching an existing one.
+fn create_temp(near: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let name = near.file_name().unwrap_or_default().to_string_lossy();
+    for n in 0u32.. {
+        let tmp = near.with_file_name(format!(".{name}.{}.{n}.p2ps-tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
 pub fn create_fresh(p: &Path) -> std::io::Result<std::fs::File> {
     match std::fs::remove_file(p) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
@@ -222,6 +236,19 @@ pub fn create_fresh(p: &Path) -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temp_file_never_replaces_existing() {
+        let dir = std::env::temp_dir().join(format!("p2ps-tmp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("a.txt");
+        let taken = dir.join(format!(".a.txt.{}.0.p2ps-tmp", std::process::id()));
+        std::fs::write(&taken, b"keep").unwrap();
+        let (tmp, _f) = create_temp(&target).unwrap();
+        assert_ne!(tmp, taken);
+        assert_eq!(std::fs::read(&taken).unwrap(), b"keep");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn e(p: &str) -> Entry {
         Entry {
