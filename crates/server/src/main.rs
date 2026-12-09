@@ -50,6 +50,13 @@ impl Args {
     }
 }
 
+fn valid_public(p: &str) -> bool {
+    p.len() <= 255
+        && p
+            .rsplit_once(':')
+            .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok_and(|n| n > 0))
+}
+
 fn main() -> anyhow::Result<()> {
     let args = Args::parse(std::env::args().skip(1))?;
     let pos: Vec<&str> = args.positional.iter().map(String::as_str).collect();
@@ -60,7 +67,10 @@ fn main() -> anyhow::Result<()> {
                 .flag("role")
                 .and_then(TokenRole::parse)
                 .context("--role send|recv|both")?;
-            let public = args.flag("public").context("--public HOST:PORT")?;
+            let public = args
+                .flag("public")
+                .filter(|p| valid_public(p))
+                .context("--public HOST:PORT")?;
             let id = load_or_create_identity(&args.path("state", "/var/lib/p2ps"))?;
             let token = add_token(&tokens, name, role)?;
             let invite = Invite {
@@ -119,4 +129,18 @@ fn sighup() -> anyhow::Result<impl futures_util::Stream<Item = ()>> {
 #[cfg(not(unix))]
 fn sighup() -> anyhow::Result<impl futures_util::Stream<Item = ()>> {
     Ok(futures_util::stream::pending())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_public;
+
+    #[test]
+    fn public_address_validated() {
+        assert!(valid_public("p2p.example.org:7700"));
+        assert!(valid_public("[2001:db8::1]:7700"));
+        for bad in ["", ":7700", "host", "host:", "host:0", "host:70000"] {
+            assert!(!valid_public(bad), "{bad}");
+        }
+    }
 }

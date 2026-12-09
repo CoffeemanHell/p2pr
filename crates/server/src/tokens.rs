@@ -50,6 +50,10 @@ impl TokenStore {
             .map(|(n, r)| (n.as_str(), *r))
     }
 
+    pub fn contains(&self, digest: &[u8; 32]) -> bool {
+        self.by_hash.contains_key(digest)
+    }
+
     pub fn names(&self) -> Vec<(String, TokenRole)> {
         let mut v: Vec<_> = self.by_hash.values().cloned().collect();
         v.sort_by(|a, b| a.0.cmp(&b.0));
@@ -112,6 +116,20 @@ fn from_hex(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// Holds an exclusive lock on `<path>.lock` until dropped.
+pub fn lock_file(path: &Path) -> anyhow::Result<fs::File> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let lock = Path::new(&name);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let f = opts.open(lock).with_context(|| lock.display().to_string())?;
+    f.lock().with_context(|| lock.display().to_string())?;
+    Ok(f)
+}
+
 pub fn write_private(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     let tmp = path.with_extension("tmp");
     let mut opts = fs::OpenOptions::new();
@@ -137,6 +155,7 @@ pub fn add_token(path: &Path, name: &str, role: TokenRole) -> anyhow::Result<[u8
     if !valid_name(name) {
         bail!("invalid name: expected [a-z0-9_-]{{1,32}}");
     }
+    let _lock = lock_file(path)?;
     TokenStore::load(path)?;
     let mut text = read_or_empty(path)?;
     if text
@@ -162,6 +181,7 @@ pub fn add_token(path: &Path, name: &str, role: TokenRole) -> anyhow::Result<[u8
 }
 
 pub fn revoke_token(path: &Path, name: &str) -> anyhow::Result<bool> {
+    let _lock = lock_file(path)?;
     let text = read_or_empty(path)?;
     let kept: Vec<&str> = text
         .lines()
@@ -190,6 +210,20 @@ pub(crate) fn tempdir() -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_adds_are_all_kept() {
+        let p = tempdir().join("tokens");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let p = p.clone();
+                std::thread::spawn(move || add_token(&p, &format!("t{i}"), TokenRole::Both).unwrap())
+            })
+            .collect();
+        let tokens: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let s = TokenStore::load(&p).unwrap();
+        assert!(tokens.iter().all(|t| s.lookup(t).is_some()));
+    }
 
     #[test]
     fn add_lookup_revoke() {

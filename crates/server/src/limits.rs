@@ -84,6 +84,12 @@ impl Limits {
             .hit(now, HOUR, FAILED_JOINS_PER_HOUR)
     }
 
+    pub fn join_blocked(&mut self, token: &str, now: Instant) -> bool {
+        self.token(token)
+            .failed_joins
+            .exceeded(now, HOUR, FAILED_JOINS_PER_HOUR)
+    }
+
     pub fn allow_handshake(&mut self, ip: IpAddr, now: Instant) -> bool {
         let Some(k) = self.key(ip) else { return false };
         !k.failed_hello.exceeded(now, MINUTE, FAILED_HELLO_PER_MIN)

@@ -218,7 +218,7 @@ async fn oversize_message_closes() {
     let mut c = Client::open(&env).await;
     c.send.write_all(&5000u16.to_be_bytes()).await.unwrap();
     c.send.write_all(&[0u8; 5000]).await.unwrap();
-    assert!(c.recv().await.is_err());
+    assert!(timeout(Duration::from_secs(6), c._conn.closed()).await.is_ok());
 }
 
 #[tokio::test]
@@ -245,7 +245,7 @@ async fn revoke_on_reload_drops_waiting_sender() {
     assert_eq!(s.recv().await.unwrap(), ServerMsg::Waiting);
     assert!(revoke_token(&env.tokens, "ali").unwrap());
     env.reload.reload();
-    assert!(s.recv().await.is_err());
+    assert!(timeout(Duration::from_secs(6), s._conn.closed()).await.is_ok());
     let (_c, m) = Client::hello(&env, env.send_token).await;
     assert_eq!(m, ServerMsg::Error(ErrorCode::Denied));
 }
@@ -291,4 +291,67 @@ async fn public_local_addrs_stripped() {
         panic!()
     };
     assert!(o.local_addrs.is_empty());
+}
+
+#[tokio::test]
+async fn replaced_token_drops_old_rooms() {
+    let env = setup().await;
+    let (mut s, _) = Client::hello(&env, env.send_token).await;
+    s.send(&ClientMsg::Create {
+        room: [4; 32],
+        offer: offer(1, vec![]),
+    })
+    .await;
+    assert_eq!(s.recv().await.unwrap(), ServerMsg::Waiting);
+    assert!(revoke_token(&env.tokens, "ali").unwrap());
+    add_token(&env.tokens, "ali", TokenRole::Send).unwrap();
+    env.reload.reload();
+    assert!(timeout(Duration::from_secs(6), s._conn.closed()).await.is_ok());
+}
+
+#[tokio::test]
+async fn revoked_after_welcome_cannot_create() {
+    let env = setup().await;
+    let (mut s, m) = Client::hello(&env, env.send_token).await;
+    assert!(matches!(m, ServerMsg::Welcome { .. }));
+    assert!(revoke_token(&env.tokens, "ali").unwrap());
+    env.reload.reload();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    s.send(&ClientMsg::Create {
+        room: [6; 32],
+        offer: offer(1, vec![]),
+    })
+    .await;
+    assert_eq!(s.recv().await.unwrap(), ServerMsg::Error(ErrorCode::Denied));
+}
+
+#[tokio::test]
+async fn failed_join_quota_blocks_live_room() {
+    let env = setup().await;
+    let (mut s, _) = Client::hello(&env, env.send_token).await;
+    s.send(&ClientMsg::Create {
+        room: [5; 32],
+        offer: offer(1, vec![]),
+    })
+    .await;
+    assert_eq!(s.recv().await.unwrap(), ServerMsg::Waiting);
+    for i in 0..20u8 {
+        let (mut c, _) = Client::hello(&env, env.recv_token).await;
+        c.send(&ClientMsg::Join {
+            room: [100 + i; 32],
+            offer: offer(2, vec![]),
+        })
+        .await;
+        assert_eq!(c.recv().await.unwrap(), ServerMsg::Error(ErrorCode::NoRoom));
+    }
+    let (mut c, _) = Client::hello(&env, env.recv_token).await;
+    c.send(&ClientMsg::Join {
+        room: [5; 32],
+        offer: offer(2, vec![]),
+    })
+    .await;
+    assert_eq!(
+        c.recv().await.unwrap(),
+        ServerMsg::Error(ErrorCode::RateLimited)
+    );
 }

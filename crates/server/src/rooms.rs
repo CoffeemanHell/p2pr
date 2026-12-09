@@ -21,6 +21,8 @@ pub struct Pairing {
 
 struct Room {
     pairing: Pairing,
+    owner: [u8; 32],
+    id: u64,
     notify: Notify,
     created: Instant,
 }
@@ -34,18 +36,22 @@ impl Room {
 #[derive(Default)]
 pub struct Rooms {
     rooms: HashMap<[u8; 32], Room>,
+    next_id: u64,
 }
 
 impl Rooms {
+    /// `owner` identifies the credential (token digest); the returned id identifies this room instance.
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         &mut self,
         room: [u8; 32],
         token: &str,
+        owner: [u8; 32],
         observed: SocketAddr,
         offer: PeerOffer,
         notify: Notify,
         now: Instant,
-    ) -> Result<(), ErrorCode> {
+    ) -> Result<u64, ErrorCode> {
         self.expire(now);
         if self
             .rooms
@@ -59,6 +65,7 @@ impl Rooms {
         if self.rooms.len() >= MAX_ROOMS || self.rooms.contains_key(&room) {
             return Err(ErrorCode::Busy);
         }
+        self.next_id += 1;
         let pairing = Pairing {
             sender_token: token.to_string(),
             sender_observed: observed,
@@ -68,11 +75,13 @@ impl Rooms {
             room,
             Room {
                 pairing,
+                owner,
+                id: self.next_id,
                 notify,
                 created: now,
             },
         );
-        Ok(())
+        Ok(self.next_id)
     }
 
     pub fn join(&mut self, room: &[u8; 32], now: Instant) -> Option<(Pairing, Notify)> {
@@ -86,18 +95,14 @@ impl Rooms {
         before - self.rooms.len()
     }
 
-    pub fn revoke(&mut self, token: &str) -> usize {
+    pub fn retain_owners(&mut self, keep: impl Fn(&[u8; 32]) -> bool) -> usize {
         let before = self.rooms.len();
-        self.rooms.retain(|_, r| r.pairing.sender_token != token);
+        self.rooms.retain(|_, r| keep(&r.owner));
         before - self.rooms.len()
     }
 
-    pub fn cancel(&mut self, room: &[u8; 32], token: &str) {
-        if self
-            .rooms
-            .get(room)
-            .is_some_and(|r| r.pairing.sender_token == token)
-        {
+    pub fn cancel(&mut self, room: &[u8; 32], id: u64) {
+        if self.rooms.get(room).is_some_and(|r| r.id == id) {
             self.rooms.remove(room);
         }
     }
@@ -130,7 +135,7 @@ mod tests {
         let mut room = [0u8; 32];
         room[..4].copy_from_slice(&id.to_be_bytes());
         let (tx, _rx) = oneshot::channel();
-        r.create(room, token, addr(), offer(), tx, now)
+        r.create(room, token, [0; 32], addr(), offer(), tx, now).map(|_| ())
     }
 
     #[test]
@@ -138,7 +143,7 @@ mod tests {
         let mut r = Rooms::default();
         let t = Instant::now();
         let (tx, _rx) = oneshot::channel();
-        r.create([9; 32], "ali", addr(), offer(), tx, t).unwrap();
+        r.create([9; 32], "ali", [1; 32], addr(), offer(), tx, t).unwrap();
         let (p, _n) = r.join(&[9; 32], t).unwrap();
         assert_eq!(p.sender_token, "ali");
         assert_eq!(p.sender_offer, offer());
@@ -180,7 +185,7 @@ mod tests {
         let mut r = Rooms::default();
         let t = Instant::now();
         let (tx, _rx) = oneshot::channel();
-        r.create([9; 32], "ali", addr(), offer(), tx, t).unwrap();
+        r.create([9; 32], "ali", [1; 32], addr(), offer(), tx, t).unwrap();
         let later = t + Duration::from_secs(601);
         assert_eq!(r.expire(later), 1);
         assert!(r.join(&[9; 32], later).is_none());
@@ -192,19 +197,23 @@ mod tests {
         let mut r = Rooms::default();
         let t = Instant::now();
         let (tx, _rx) = oneshot::channel();
-        r.create([9; 32], "ali", addr(), offer(), tx, t).unwrap();
+        r.create([9; 32], "ali", [1; 32], addr(), offer(), tx, t).unwrap();
         assert!(r.join(&[9; 32], t + Duration::from_secs(601)).is_none());
     }
 
     #[test]
-    fn cancel_only_own_room() {
+    fn cancel_only_own_instance() {
         let mut r = Rooms::default();
+        let t = Instant::now();
         let (tx, _rx) = oneshot::channel();
-        r.create([9; 32], "ali", addr(), offer(), tx, Instant::now())
-            .unwrap();
-        r.cancel(&[9; 32], "veli");
+        let old = r.create([9; 32], "ali", [1; 32], addr(), offer(), tx, t).unwrap();
+        let later = t + Duration::from_secs(601);
+        r.expire(later);
+        let (tx, _rx) = oneshot::channel();
+        let new = r.create([9; 32], "ali", [1; 32], addr(), offer(), tx, later).unwrap();
+        r.cancel(&[9; 32], old);
         assert_eq!(r.len(), 1);
-        r.cancel(&[9; 32], "ali");
+        r.cancel(&[9; 32], new);
         assert!(r.is_empty());
     }
 
@@ -212,10 +221,13 @@ mod tests {
     fn revoke_drops_rooms_and_notifies() {
         let mut r = Rooms::default();
         let (tx, mut rx) = oneshot::channel();
-        r.create([9; 32], "ali", addr(), offer(), tx, Instant::now())
+        r.create([9; 32], "ali", [1; 32], addr(), offer(), tx, Instant::now())
             .unwrap();
-        assert_eq!(r.revoke("ali"), 1);
+        let (tx2, _rx2) = oneshot::channel();
+        r.create([8; 32], "ali", [2; 32], addr(), offer(), tx2, Instant::now())
+            .unwrap();
+        assert_eq!(r.retain_owners(|o| *o != [1; 32]), 1);
         assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
-        assert!(r.is_empty());
+        assert_eq!(r.len(), 1);
     }
 }
