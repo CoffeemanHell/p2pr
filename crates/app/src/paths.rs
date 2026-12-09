@@ -164,19 +164,24 @@ pub fn create_dirs_within(base: &Path, rel: &Path) -> std::io::Result<()> {
 pub fn publish(from: &Path, target: &Path) -> std::io::Result<PathBuf> {
     loop {
         let cand = unique_path(target);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&cand)
-        {
-            Ok(_) => {
-                return match move_onto(from, &cand) {
-                    Ok(()) => Ok(cand),
-                    Err(e) => {
-                        let _ = std::fs::remove_file(&cand);
-                        Err(e)
-                    }
-                };
+        let placed = match place(from, &cand) {
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                let tmp = cand.with_file_name(format!(
+                    ".{}.p2ps-tmp",
+                    cand.file_name().unwrap_or_default().to_string_lossy()
+                ));
+                let r = create_fresh(&tmp)
+                    .and_then(|mut out| std::io::copy(&mut std::fs::File::open(from)?, &mut out))
+                    .and_then(|_| place(&tmp, &cand));
+                let _ = std::fs::remove_file(&tmp);
+                r
+            }
+            r => r,
+        };
+        match placed {
+            Ok(()) => {
+                let _ = std::fs::remove_file(from);
+                return Ok(cand);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -184,23 +189,22 @@ pub fn publish(from: &Path, target: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-fn move_onto(from: &Path, reserved: &Path) -> std::io::Result<()> {
-    match std::fs::rename(from, reserved) {
-        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-            let tmp = reserved.with_file_name(format!(
-                ".{}.p2ps-tmp",
-                reserved.file_name().unwrap_or_default().to_string_lossy()
-            ));
-            let copied = create_fresh(&tmp)
-                .and_then(|mut out| std::io::copy(&mut std::fs::File::open(from)?, &mut out))
-                .and_then(|_| std::fs::rename(&tmp, reserved));
-            if copied.is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
-            copied?;
-            std::fs::remove_file(from)
+/// Makes `src` visible at `dst`, failing with `AlreadyExists` instead of replacing `dst`.
+fn place(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind::{AlreadyExists, CrossesDevices};
+    match std::fs::hard_link(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) if matches!(e.kind(), AlreadyExists | CrossesDevices) => Err(e),
+        // shortcut: without hard links (FAT, exFAT) reserve-then-rename stays racy against local processes.
+        Err(_) => {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dst)?;
+            std::fs::rename(src, dst).inspect_err(|_| {
+                let _ = std::fs::remove_file(dst);
+            })
         }
-        r => r,
     }
 }
 

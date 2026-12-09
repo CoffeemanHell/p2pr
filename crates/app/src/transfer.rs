@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use p2ps_proto::{read_big, write_big};
+use p2ps_proto::{MAX_BIG, read_big, write_big};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -136,6 +136,10 @@ async fn send_inner(
 
 pub const STAGING_DIR: &str = ".p2ps";
 
+pub fn manifest_fits(entries: &[Entry]) -> bool {
+    postcard::to_allocvec(&Ctrl::Manifest(entries.to_vec())).is_ok_and(|b| b.len() <= MAX_BIG)
+}
+
 /// Short, fixed-length staging name bound to both the path and the expected content.
 pub fn staging_key(entry: &Entry) -> String {
     let mut h = blake3::Hasher::new();
@@ -157,7 +161,11 @@ enum Resume {
 fn resume_state(dest: &Path, part: &Path, done: &Path, entry: &Entry) -> Resume {
     if let Ok(rel) = std::fs::read_to_string(done) {
         let fin = dest.join(&rel);
-        if std::fs::symlink_metadata(&fin).is_ok_and(|m| m.is_file() && m.len() == entry.size) {
+        let unchanged = std::fs::symlink_metadata(&fin)
+            .is_ok_and(|m| m.is_file() && m.len() == entry.size)
+            && hash_file(&fin, &AtomicBool::new(false), |_| {})
+                .is_ok_and(|(h, _)| blake3::Hash::from(h) == blake3::Hash::from(entry.hash));
+        if unchanged {
             return Resume::Done(fin);
         }
     }
@@ -210,11 +218,22 @@ async fn recv_inner(
         .iter()
         .map(|k| staging.join(format!("{k}.done")))
         .collect();
-    let resume: Vec<Resume> = entries
-        .iter()
-        .enumerate()
-        .map(|(i, e)| resume_state(dest, &parts[i], &dones[i], e))
-        .collect();
+    let resume: Vec<Resume> = {
+        let (dest, entries, parts, dones) = (
+            dest.to_path_buf(),
+            entries.clone(),
+            parts.clone(),
+            dones.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            entries
+                .iter()
+                .enumerate()
+                .map(|(i, e)| resume_state(&dest, &parts[i], &dones[i], e))
+                .collect()
+        })
+        .await?
+    };
     let offsets: Vec<u64> = resume
         .iter()
         .zip(&entries)
@@ -358,6 +377,22 @@ async fn ack(tx: &mut quinn::SendStream, index: usize, ok: bool) -> anyhow::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entries(n: usize, path_len: usize) -> Vec<Entry> {
+        (0..n)
+            .map(|i| Entry {
+                path: format!("{i:05}{}", "p".repeat(path_len - 5)),
+                size: 0,
+                hash: [0; 32],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn manifest_fits_uses_actual_encoding() {
+        assert!(manifest_fits(&entries(5000, 170)));
+        assert!(!manifest_fits(&entries(5000, 200)));
+    }
 
     #[test]
     fn entry_lock_is_exclusive() {

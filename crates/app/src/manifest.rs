@@ -8,11 +8,10 @@ use std::{
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
-use p2ps_proto::MAX_BIG;
-
 use crate::paths::{sanitize, validate_manifest};
 
 const CANCELLED: &str = "İptal edildi.";
+const TOO_BIG: &str = "Dosya listesi çok büyük: daha az dosya veya daha kısa adlar seçin.";
 
 pub const MAX_ENTRIES: usize = 10_000;
 const HASH_CHUNK: usize = 16 << 20;
@@ -52,13 +51,13 @@ pub fn build_manifest(
         .iter()
         .map(|(rel, _, _)| Entry {
             path: rel.clone(),
-            size: u64::MAX,
-            hash: [0xff; 32],
+            size: 0,
+            hash: [0; 32],
         })
         .collect();
-    // Upper bound of the framed manifest: worst-case varints plus the enum tag.
-    if postcard::to_allocvec(&bound)?.len() + 16 > MAX_BIG {
-        bail!("Dosya listesi çok büyük: daha az dosya veya daha kısa adlar seçin.");
+    // Smallest possible encoding, so a hopeless batch fails before hashing.
+    if !crate::transfer::manifest_fits(&bound) {
+        bail!(TOO_BIG);
     }
     let total = found.iter().map(|(_, _, size)| size).sum();
     let mut done = 0;
@@ -75,6 +74,9 @@ pub fn build_manifest(
             hash,
         });
         sources.push(path);
+    }
+    if !crate::transfer::manifest_fits(&entries) {
+        bail!(TOO_BIG);
     }
     validate_manifest(&entries).map_err(|e| anyhow::anyhow!("Dosya listesi gönderilemez: {e}"))?;
     Ok((entries, sources))

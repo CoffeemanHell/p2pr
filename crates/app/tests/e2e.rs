@@ -439,6 +439,25 @@ mod transfer {
     }
 
     #[tokio::test]
+    async fn changed_completed_file_is_sent_again() {
+        let src = tempdir();
+        let dest = tempdir();
+        std::fs::write(src.join("a.txt"), b"ilk").unwrap();
+        std::fs::write(dest.join("a.txt"), b"xyz").unwrap();
+        let key = staging_key(&Entry {
+            path: "a.txt".into(),
+            size: 3,
+            hash: *blake3::hash(b"ilk").as_bytes(),
+        });
+        std::fs::create_dir_all(dest.join(STAGING_DIR)).unwrap();
+        std::fs::write(dest.join(STAGING_DIR).join(format!("{key}.done")), "a.txt").unwrap();
+        let (_, r) = run(vec![src.join("a.txt")], &dest).await;
+        assert_eq!(r, Event::Done(vec![dest.join("a (1).txt")]));
+        assert_eq!(std::fs::read(dest.join("a (1).txt")).unwrap(), b"ilk");
+        assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"xyz");
+    }
+
+    #[tokio::test]
     async fn staging_names_do_not_alias_user_files() {
         let src = tempdir();
         let dest = tempdir();
