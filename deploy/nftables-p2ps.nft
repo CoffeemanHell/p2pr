@@ -17,5 +17,8 @@ table inet p2ps {
 		type filter hook input priority filter - 1; policy accept;
 		udp dport 7700 update @flood4 { ip saddr limit rate over 200/second burst 400 packets } drop
 		udp dport 7700 update @flood6 { ip6 saddr and ffff:ffff:ffff:ffff:: limit rate over 200/second burst 400 packets } drop
+		# Sources that could not be added to a full set share one limit.
+		udp dport 7700 ip saddr != @flood4 limit rate over 2000/second burst 4000 packets drop
+		udp dport 7700 ip6 saddr and ffff:ffff:ffff:ffff:: != @flood6 limit rate over 2000/second burst 4000 packets drop
 	}
 }

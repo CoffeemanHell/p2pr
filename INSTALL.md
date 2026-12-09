@@ -2,7 +2,7 @@
 
 ## Build
 
-Requires a stable Rust toolchain with edition 2024 support (1.85 or later).
+Requires Rust 1.95 or later.
 
 ```sh
 cargo build --release -p p2ps          # client: target/release/p2ps
@@ -20,7 +20,7 @@ sudo install -m 0644 deploy/logrotate-p2ps /etc/logrotate.d/p2ps
 sudo systemctl enable --now p2ps
 ```
 
-The server listens on UDP 7700, which must be open in the firewall. `deploy/nftables-p2ps.nft` drops traffic above 200 packets per second per source address (per /64 for IPv6) and can be `include`d into an existing nftables configuration.
+The server listens on UDP 7700, which must be open in the firewall. `deploy/nftables-p2ps.nft` drops traffic above 200 packets per second per source address (per /64 for IPv6), with a shared limit of 2000 packets per second for sources it cannot track, and can be `include`d into an existing nftables configuration.
 
 `run` options: `--listen [::]:7700`, `--state /var/lib/p2ps`, `--tokens /etc/p2ps/tokens`, `--source-url URL`.
 

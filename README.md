@@ -22,7 +22,8 @@ See `INSTALL.md`.
 ## Privacy
 
 - Peers see each other's public IP address and local network IPv4 address.
-- The server logs only the token name, IP address and time; logs are kept for 7 days.
+- The server logs the token name, IP address and time of each request; a pairing also records the token name of the other side.
+- Logs are rotated daily and rotated files are deleted after 7 days.
 
 ## Contributing
 

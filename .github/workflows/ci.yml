@@ -17,6 +17,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -28,6 +30,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@v2
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo install --locked cargo-audit
@@ -48,13 +52,15 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release --workspace
       - shell: bash
         run: |
           mkdir dist
           for f in ${{ matrix.files }}; do cp "$f" "dist/$(basename "${f%.exe}")-${{ runner.os }}-${{ runner.arch }}$([[ $f == *.exe ]] && echo .exe)"; done
-          cd dist && sha256sum * > SHA256SUMS-${{ runner.os }}-${{ runner.arch }}
+          cd dist && sha256sum -- * > SHA256SUMS-${{ runner.os }}-${{ runner.arch }}
       - uses: actions/upload-artifact@v4
         with:
           name: p2ps-${{ runner.os }}-${{ runner.arch }}
