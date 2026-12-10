@@ -203,7 +203,21 @@ pub async fn recv_files(
     dest: &Path,
     progress: impl Fn(Progress),
 ) -> anyhow::Result<Vec<PathBuf>> {
-    let r = recv_inner(conn, dest, progress)
+    let ctl = conn
+        .accept_bi()
+        .await
+        .map_err(|e| explain(conn, e.into()))?;
+    recv_files_on(conn, ctl, dest, progress).await
+}
+
+/// Receives on `ctl`, the control stream the sender opened on `conn`.
+pub async fn recv_files_on(
+    conn: &quinn::Connection,
+    ctl: crate::punch::Ctl,
+    dest: &Path,
+    progress: impl Fn(Progress),
+) -> anyhow::Result<Vec<PathBuf>> {
+    let r = recv_inner(conn, ctl, dest, progress)
         .await
         .map_err(|e| explain(conn, e));
     if r.is_ok() {
@@ -214,10 +228,10 @@ pub async fn recv_files(
 
 async fn recv_inner(
     conn: &quinn::Connection,
+    (mut ctl_tx, mut ctl_rx): crate::punch::Ctl,
     dest: &Path,
     progress: impl Fn(Progress),
 ) -> anyhow::Result<Vec<PathBuf>> {
-    let (mut ctl_tx, mut ctl_rx) = conn.accept_bi().await?;
     let entries = match read_big(&mut ctl_rx).await {
         Ok(Ctrl::Manifest(e)) => e,
         _ => return Err(fail(conn, BAD_DATA)),
@@ -235,6 +249,16 @@ async fn recv_inner(
         .iter()
         .map(|k| staging.join(format!("{k}.done")))
         .collect();
+    let lock_of = |i: usize| staging.join(format!("{}.lock", keys[i]));
+    // A partial file is locked before its offset is read, so clear_staging cannot remove it meanwhile.
+    let mut held: Vec<Option<EntryLock>> = Vec::with_capacity(entries.len());
+    for (i, part) in parts.iter().enumerate() {
+        held.push(if std::fs::symlink_metadata(part).is_ok() {
+            Some(lock_entry(&lock_of(i)).map_err(|e| fail(conn, &e))?)
+        } else {
+            None
+        });
+    }
     let resume: Vec<Resume> = {
         let (dest, entries, parts, dones) = (
             dest.to_path_buf(),
@@ -288,8 +312,10 @@ async fn recv_inner(
             continue;
         }
         let part = &parts[index];
-        let lock = staging.join(format!("{}.lock", keys[index]));
-        let _lock = lock_entry(&lock).map_err(|e| fail(conn, &e))?;
+        let _lock = match held[index].take() {
+            Some(l) => l,
+            None => lock_entry(&lock_of(index)).map_err(|e| fail(conn, &e))?,
+        };
         let mut f = if offset == 0 {
             tokio::fs::File::from_std(create_fresh(part)?)
         } else {

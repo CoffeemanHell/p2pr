@@ -4,8 +4,8 @@ use std::{
 };
 
 use p2ps::{
-    AppError, PeerInfo, bind_endpoint, establish, local_candidate, rendezvous_connect,
-    rendezvous_create, rendezvous_join,
+    AppError, Inbound, PeerInfo, bind_endpoint, dial_receiver, local_candidate, reach_sender,
+    rendezvous_connect, rendezvous_create, rendezvous_join,
 };
 use p2ps_proto::{Identity, Invite, PeerOffer, Role, RoomSecret, peer_mac};
 use p2ps_server::{
@@ -120,27 +120,67 @@ async fn pair(n: &Net, tamper: bool) -> (Side, Side, [u8; 32]) {
     )
 }
 
+async fn exchange(s: &Side, r: &Side, key: &[u8; 32]) {
+    let inbound = Inbound::listen(&s.ep, &s.id).unwrap();
+    let sender = async {
+        let conn = dial_receiver(&s.ep, &s.id, key, &s.peer, &inbound)
+            .await
+            .unwrap();
+        let (mut w, _) = conn.open_bi().await.unwrap();
+        w.write_all(b"hi").await.unwrap();
+        w.finish().unwrap();
+        conn
+    };
+    let receiver = async {
+        let (conn, (_, mut rd)) = reach_sender(&r.ep, &r.id, key, &r.peer).await.unwrap();
+        assert_eq!(rd.read_to_end(16).await.unwrap(), b"hi");
+        conn
+    };
+    let _ = tokio::join!(sender, receiver);
+}
+
+fn hide(peer: &mut PeerInfo) {
+    peer.observed = "192.0.2.1:9".parse().unwrap();
+    peer.offer.local_addrs.clear();
+}
+
 #[tokio::test]
 async fn two_clients_connect_directly() {
     let n = net().await;
     let (s, r, key) = pair(&n, false).await;
-    let (sc, rc) = tokio::join!(
-        establish(&s.ep, Role::Sender, &s.id, &key, &s.peer),
-        establish(&r.ep, Role::Receiver, &r.id, &key, &r.peer)
-    );
-    let (sc, rc) = (sc.unwrap(), rc.unwrap());
-    let mut w = rc.open_uni().await.unwrap();
-    w.write_all(b"hi").await.unwrap();
-    w.finish().unwrap();
-    let mut rd = sc.accept_uni().await.unwrap();
-    assert_eq!(rd.read_to_end(16).await.unwrap(), b"hi");
+    exchange(&s, &r, &key).await;
+}
+
+#[tokio::test]
+async fn connects_when_only_the_receiver_can_dial() {
+    let n = net().await;
+    let (mut s, r, key) = pair(&n, false).await;
+    hide(&mut s.peer);
+    exchange(&s, &r, &key).await;
+}
+
+#[tokio::test]
+async fn connects_when_only_the_sender_can_dial() {
+    let n = net().await;
+    let (s, mut r, key) = pair(&n, false).await;
+    hide(&mut r.peer);
+    exchange(&s, &r, &key).await;
+}
+
+#[tokio::test]
+async fn sender_refuses_receivers_it_does_not_expect() {
+    let n = net().await;
+    let (s, r, key) = pair(&n, false).await;
+    let _inbound = Inbound::listen(&s.ep, &s.id).unwrap();
+    let res = reach_sender(&r.ep, &r.id, &key, &r.peer).await;
+    assert!(matches!(res, Err(AppError::NoDirect)));
 }
 
 #[tokio::test]
 async fn tampered_mac_rejected() {
     let n = net().await;
     let (_s, r, key) = pair(&n, true).await;
-    let res = establish(&r.ep, Role::Receiver, &r.id, &key, &r.peer).await;
+    let res = reach_sender(&r.ep, &r.id, &key, &r.peer).await;
     assert!(matches!(res, Err(AppError::PeerAuth)));
 }
 
@@ -175,7 +215,7 @@ async fn unreachable_peer_times_out() {
         name: "ali".into(),
     };
     let t = Instant::now();
-    let res = establish(&ep, Role::Receiver, &id, &key, &peer).await;
+    let res = reach_sender(&ep, &id, &key, &peer).await;
     assert!(matches!(res, Err(AppError::NoDirect)));
     assert!(t.elapsed() < Duration::from_secs(17));
 }
@@ -244,6 +284,7 @@ mod transfer {
             n.send_invite.clone(),
             inputs,
             Capacity::default(),
+            Default::default(),
             stx,
         ));
         let Event::Code(code) = wait_for(&srx, |e| matches!(e, Event::Code(_))).await else {
@@ -331,6 +372,7 @@ mod transfer {
             n.send_invite.clone(),
             vec![src.join("a.txt")],
             cap,
+            Default::default(),
             stx,
         ));
         let Event::Code(code) = wait_for(&srx, |e| matches!(e, Event::Code(_))).await else {
@@ -361,6 +403,7 @@ mod transfer {
             n.send_invite.clone(),
             vec![src.join("a.txt")],
             Capacity::default(),
+            Default::default(),
             stx,
         ));
         let Event::Code(code) = wait_for(&srx, |e| matches!(e, Event::Code(_))).await else {
@@ -378,6 +421,40 @@ mod transfer {
     }
 
     #[tokio::test]
+    async fn finishing_closes_the_room_and_reports_done() {
+        let src = tempdir();
+        std::fs::write(src.join("a.txt"), b"x").unwrap();
+        let n = net().await;
+        let (stx, srx) = mpsc::channel();
+        let cap = Capacity {
+            receivers: 2,
+            per_ip: 2,
+        };
+        let finish = Arc::new(tokio::sync::Notify::new());
+        tokio::spawn(send(
+            n.send_invite.clone(),
+            vec![src.join("a.txt")],
+            cap,
+            finish.clone(),
+            stx,
+        ));
+        let Event::Code(code) = wait_for(&srx, |e| matches!(e, Event::Code(_))).await else {
+            unreachable!()
+        };
+        let ticket = Ticket::decode(&code).unwrap();
+        let dest = tempdir();
+        let (tx, rx) = mpsc::channel();
+        receive(ticket.clone(), dest.to_path_buf(), tx).await;
+        assert!(matches!(final_event(&rx).await, Event::Done(_)));
+        wait_for(&srx, |e| matches!(e, Event::PeerDone(0))).await;
+        finish.notify_one();
+        assert!(matches!(final_event(&srx).await, Event::Done(_)));
+        let (tx, rx) = mpsc::channel();
+        receive(ticket, dest.to_path_buf(), tx).await;
+        assert!(matches!(final_event(&rx).await, Event::Failed(_)));
+    }
+
+    #[tokio::test]
     async fn one_failing_receiver_does_not_stop_the_others() {
         let src = tempdir();
         std::fs::write(src.join("a.txt"), b"herkese").unwrap();
@@ -391,6 +468,7 @@ mod transfer {
             n.send_invite.clone(),
             vec![src.join("a.txt")],
             cap,
+            Default::default(),
             stx,
         ));
         let Event::Code(code) = wait_for(&srx, |e| matches!(e, Event::Code(_))).await else {
@@ -700,6 +778,38 @@ mod transfer {
         let (res, _) = tokio::join!(recv_files(&r, &dest, |_| {}), sender);
         assert_eq!(res.unwrap_err().to_string(), "Göndericiden geçersiz veri.");
         assert!(!dest.join("a").exists());
+    }
+
+    #[tokio::test]
+    async fn cleanup_spares_a_partial_file_once_its_offset_is_sent() {
+        let dest = tempdir();
+        let (s, r) = direct().await;
+        let entry = Entry {
+            path: "a".into(),
+            size: 5,
+            hash: b3(b"hello"),
+        };
+        let staging = dest.join(STAGING_DIR);
+        std::fs::create_dir_all(&staging).unwrap();
+        let part = staging.join(format!("{}.part", staging_key(&entry)));
+        std::fs::write(&part, b"hel").unwrap();
+        let sender = async {
+            let (_send, _recv, offsets) = raw_sender(&s, vec![entry]).await;
+            assert_eq!(offsets, [3]);
+            p2ps::transfer::clear_staging(&dest);
+            raw_stream(&s, 0, 3, b"lo").await;
+            s.closed().await
+        };
+        let (res, _) = tokio::join!(
+            async {
+                let res = recv_files(&r, &dest, |_| {}).await;
+                r.close(0u32.into(), b"");
+                res
+            },
+            sender
+        );
+        assert_eq!(res.unwrap(), [dest.join("a")]);
+        assert_eq!(std::fs::read(dest.join("a")).unwrap(), b"hello");
     }
 
     #[tokio::test]

@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeSet, VecDeque},
     path::PathBuf,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -45,6 +45,7 @@ struct Job {
     role: Role,
     rx: mpsc::Receiver<Event>,
     task: tokio::task::JoinHandle<()>,
+    finish: Arc<tokio::sync::Notify>,
     receivers: u8,
     preparing: Option<(u64, u64)>,
     code: Option<String>,
@@ -60,11 +61,13 @@ impl Job {
         receivers: u8,
         rx: mpsc::Receiver<Event>,
         task: tokio::task::JoinHandle<()>,
+        finish: Arc<tokio::sync::Notify>,
     ) -> Self {
         Self {
             role,
             rx,
             task,
+            finish,
             receivers,
             preparing: None,
             code: None,
@@ -171,7 +174,7 @@ impl App {
         ctx: &egui::Context,
         role: Role,
         receivers: u8,
-        run: impl FnOnce(mpsc::Sender<Event>) -> tokio::task::JoinHandle<()>,
+        run: impl FnOnce(mpsc::Sender<Event>, Arc<tokio::sync::Notify>) -> tokio::task::JoinHandle<()>,
     ) {
         let (tx, rx_inner) = mpsc::channel();
         let (ui_tx, rx) = mpsc::channel();
@@ -184,7 +187,9 @@ impl App {
                 ctx.request_repaint();
             }
         });
-        self.screen = Screen::Job(Job::new(role, receivers, rx, run(tx)));
+        let finish = Arc::new(tokio::sync::Notify::new());
+        let task = run(tx, finish.clone());
+        self.screen = Screen::Job(Job::new(role, receivers, rx, task, finish));
     }
 
     fn handle(&self) -> tokio::runtime::Handle {
@@ -200,8 +205,8 @@ impl App {
             return;
         };
         let (rt, capacity) = (self.handle(), self.capacity);
-        self.start(ctx, Role::Send, capacity.receivers, move |tx| {
-            rt.spawn(crate::send(invite, inputs, capacity, tx))
+        self.start(ctx, Role::Send, capacity.receivers, move |tx, finish| {
+            rt.spawn(crate::send(invite, inputs, capacity, finish, tx))
         });
     }
 
@@ -209,7 +214,7 @@ impl App {
         let dest = self.download_dir.clone();
         self.used_dirs.insert(dest.clone());
         let rt = self.handle();
-        self.start(ctx, Role::Receive, 1, move |tx| {
+        self.start(ctx, Role::Receive, 1, move |tx, _| {
             rt.spawn(crate::receive(ticket, dest, tx))
         });
     }
@@ -326,6 +331,11 @@ impl App {
                 }
                 self.screen = Screen::home();
             }
+            Action::Finish => {
+                if let Screen::Job(job) = &self.screen {
+                    job.finish.notify_one();
+                }
+            }
             Action::Home => self.screen = Screen::home(),
             Action::OpenSettings => self.screen = Screen::Settings,
             Action::PickDownloadDir => {
@@ -348,6 +358,7 @@ enum Action {
     PickFolders,
     Begin(String),
     Cancel,
+    Finish,
     Home,
     OpenSettings,
     PickDownloadDir,
@@ -747,7 +758,11 @@ fn job_view(ui: &mut egui::Ui, job: &Job) -> Action {
         }
     } else {
         let idle = !job.peers.is_empty() && job.peers.iter().all(Peer::finished);
-        if button(ui, if idle { "Bitir" } else { "İptal" }).clicked() {
+        if idle {
+            if button(ui, "Bitir").clicked() {
+                return Action::Finish;
+            }
+        } else if button(ui, "İptal").clicked() {
             return Action::Cancel;
         }
     }

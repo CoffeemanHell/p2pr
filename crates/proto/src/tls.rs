@@ -138,10 +138,18 @@ impl ServerCertVerifier for PinnedServer {
     }
 }
 
-#[derive(Debug)]
+/// Decides which client certificate fingerprints a server accepts.
+pub type ClientFilter = Arc<dyn Fn(&[u8; 32]) -> bool + Send + Sync>;
+
 struct PinnedClient {
-    fp: [u8; 32],
+    allow: ClientFilter,
     algs: WebPkiSupportedAlgorithms,
+}
+
+impl std::fmt::Debug for PinnedClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PinnedClient")
+    }
 }
 
 impl ClientCertVerifier for PinnedClient {
@@ -155,7 +163,15 @@ impl ClientCertVerifier for PinnedClient {
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
-        check_fp(end_entity, &self.fp).map(|_| ClientCertVerified::assertion())
+        let fp = spki_fingerprint(end_entity)
+            .map_err(|_| Error::InvalidCertificate(CertificateError::BadEncoding))?;
+        if (self.allow)(&fp) {
+            Ok(ClientCertVerified::assertion())
+        } else {
+            Err(Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ))
+        }
     }
 
     fn verify_tls12_signature(
@@ -213,12 +229,22 @@ pub fn server_config(
     alpn: &[u8],
     require_client_fp: Option<[u8; 32]>,
 ) -> anyhow::Result<quinn::ServerConfig> {
+    let allow = require_client_fp.map(|fp| -> ClientFilter { Arc::new(move |c| *c == fp) });
+    server_config_with(me, alpn, allow)
+}
+
+/// Like `server_config`, but `allow` may admit several pinned clients.
+pub fn server_config_with(
+    me: &Identity,
+    alpn: &[u8],
+    allow: Option<ClientFilter>,
+) -> anyhow::Result<quinn::ServerConfig> {
     let p = provider();
     let builder =
         rustls::ServerConfig::builder_with_provider(p.clone()).with_protocol_versions(&[&TLS13])?;
-    let builder = match require_client_fp {
-        Some(fp) => builder.with_client_cert_verifier(Arc::new(PinnedClient {
-            fp,
+    let builder = match allow {
+        Some(allow) => builder.with_client_cert_verifier(Arc::new(PinnedClient {
+            allow,
             algs: p.signature_verification_algorithms,
         })),
         None => builder.with_no_client_auth(),
@@ -229,6 +255,15 @@ pub fn server_config(
     Ok(quinn::ServerConfig::with_crypto(Arc::new(
         QuicServerConfig::try_from(tls)?,
     )))
+}
+
+/// The pinned fingerprint of the certificate the peer of `conn` presented.
+pub fn peer_fingerprint(conn: &quinn::Connection) -> Option<[u8; 32]> {
+    let certs = conn
+        .peer_identity()?
+        .downcast::<Vec<CertificateDer<'static>>>()
+        .ok()?;
+    spki_fingerprint(certs.first()?).ok()
 }
 
 pub fn peer_transport() -> quinn::TransportConfig {

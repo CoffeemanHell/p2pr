@@ -1,30 +1,79 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use p2ps_proto::{
-    ALPN_PEER, Identity, Role, client_config, filter_local, peer_transport, server_config,
-    verify_peer_mac,
+    ALPN_PEER, ClientFilter, Identity, Role, client_config, filter_local, peer_fingerprint,
+    peer_transport, server_config, server_config_with, verify_peer_mac,
 };
+use tokio::sync::oneshot;
 
 use crate::net::{AppError, PeerInfo};
 
 pub const PUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The receiver listens (installing a peer listener on `ep` until return or cancellation) while
-/// punching toward the sender; the sender only dials, so one sender endpoint can reach many receivers.
-pub async fn establish(
-    ep: &quinn::Endpoint,
-    role: Role,
-    me: &Identity,
-    key: &[u8; 32],
-    peer: &PeerInfo,
-) -> Result<quinn::Connection, AppError> {
-    let other = match role {
-        Role::Sender => Role::Receiver,
-        Role::Receiver => Role::Sender,
-    };
-    let fp = peer.offer.fp;
-    if !verify_peer_mac(key, other, &fp, &peer.offer.mac) {
+/// The control stream the sender opens on the connection it chose.
+pub type Ctl = (quinn::SendStream, quinn::RecvStream);
+
+type Waiting = Arc<Mutex<HashMap<[u8; 32], oneshot::Sender<quinn::Connection>>>>;
+
+/// The sender's listener: admits only receivers it is currently dialing, matched by certificate.
+pub struct Inbound {
+    ep: quinn::Endpoint,
+    waiting: Waiting,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Inbound {
+    pub fn listen(ep: &quinn::Endpoint, me: &Identity) -> anyhow::Result<Self> {
+        let waiting = Waiting::default();
+        let w = waiting.clone();
+        let allow: ClientFilter = Arc::new(move |fp| w.lock().unwrap().contains_key(fp));
+        let mut sc = server_config_with(me, ALPN_PEER, Some(allow))?;
+        sc.transport_config(Arc::new(peer_transport()));
+        ep.set_server_config(Some(sc));
+        let (acc, w) = (ep.clone(), waiting.clone());
+        let task = tokio::spawn(async move {
+            while let Some(inc) = acc.accept().await {
+                let w = w.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = inc.await else { return };
+                    let tx = peer_fingerprint(&conn).and_then(|fp| w.lock().unwrap().remove(&fp));
+                    if let Some(tx) = tx {
+                        let _ = tx.send(conn);
+                    }
+                });
+            }
+        });
+        Ok(Self {
+            ep: ep.clone(),
+            waiting,
+            task,
+        })
+    }
+}
+
+impl Drop for Inbound {
+    fn drop(&mut self) {
+        self.ep.set_server_config(None);
+        self.task.abort();
+    }
+}
+
+struct Expected<'a>(&'a Inbound, [u8; 32]);
+
+impl Drop for Expected<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.lock().unwrap().remove(&self.1);
+    }
+}
+
+fn checked(key: &[u8; 32], role: Role, peer: &PeerInfo) -> Result<Vec<SocketAddr>, AppError> {
+    if !verify_peer_mac(key, role, &peer.offer.fp, &peer.offer.mac) {
         return Err(AppError::PeerAuth);
     }
     let mut candidates = vec![peer.observed];
@@ -33,21 +82,71 @@ pub async fn establish(
             candidates.push(a);
         }
     }
+    Ok(candidates)
+}
+
+fn dialer(me: &Identity, fp: [u8; 32]) -> Result<quinn::ClientConfig, AppError> {
     let mut cc = client_config(fp, ALPN_PEER, Some(me))?;
     cc.transport_config(Arc::new(peer_transport()));
-    let result = match role {
-        Role::Receiver => {
-            let mut sc = server_config(me, ALPN_PEER, Some(fp))?;
-            sc.transport_config(Arc::new(peer_transport()));
-            ep.set_server_config(Some(sc));
-            let _listener = Listener(ep);
-            tokio::time::timeout(PUNCH_TIMEOUT, accept(ep, &cc, &candidates)).await
-        }
-        Role::Sender => {
-            tokio::time::timeout(PUNCH_TIMEOUT, connect_any(ep, &cc, &candidates)).await
+    Ok(cc)
+}
+
+/// Sender side: dials the receiver while accepting its dial through `inbound`; the first
+/// connection either way is the one used.
+pub async fn dial_receiver(
+    ep: &quinn::Endpoint,
+    me: &Identity,
+    key: &[u8; 32],
+    peer: &PeerInfo,
+    inbound: &Inbound,
+) -> Result<quinn::Connection, AppError> {
+    let candidates = checked(key, Role::Receiver, peer)?;
+    let cc = dialer(me, peer.offer.fp)?;
+    let (tx, rx) = oneshot::channel();
+    inbound.waiting.lock().unwrap().insert(peer.offer.fp, tx);
+    let _expected = Expected(inbound, peer.offer.fp);
+    let out = async {
+        match connect_any(ep, &cc, &candidates).await {
+            Some(c) => c,
+            None => std::future::pending().await,
         }
     };
-    result.ok().flatten().ok_or(AppError::NoDirect)
+    let inb = async {
+        match rx.await {
+            Ok(c) => c,
+            Err(_) => std::future::pending().await,
+        }
+    };
+    let first = async {
+        tokio::select! {
+            c = out => c,
+            c = inb => c,
+        }
+    };
+    tokio::time::timeout(PUNCH_TIMEOUT, first)
+        .await
+        .map_err(|_| AppError::NoDirect)
+}
+
+/// Receiver side: listens and dials at once; the sender picks one of the connections by opening
+/// the control stream on it, and that connection is returned with the stream.
+pub async fn reach_sender(
+    ep: &quinn::Endpoint,
+    me: &Identity,
+    key: &[u8; 32],
+    peer: &PeerInfo,
+) -> Result<(quinn::Connection, Ctl), AppError> {
+    let candidates = checked(key, Role::Sender, peer)?;
+    let cc = dialer(me, peer.offer.fp)?;
+    let mut sc = server_config(me, ALPN_PEER, Some(peer.offer.fp))?;
+    sc.transport_config(Arc::new(peer_transport()));
+    ep.set_server_config(Some(sc));
+    let _listener = Listener(ep);
+    tokio::time::timeout(PUNCH_TIMEOUT, chosen(ep, &cc, &candidates))
+        .await
+        .ok()
+        .flatten()
+        .ok_or(AppError::NoDirect)
 }
 
 struct Listener<'a>(&'a quinn::Endpoint);
@@ -58,26 +157,39 @@ impl Drop for Listener<'_> {
     }
 }
 
-async fn accept(
+async fn chosen(
     ep: &quinn::Endpoint,
     cc: &quinn::ClientConfig,
     candidates: &[SocketAddr],
-) -> Option<quinn::Connection> {
-    // Outgoing attempts only open our NAT toward the sender; their result is irrelevant.
-    let mut punches: FuturesUnordered<_> = candidates
+) -> Option<(quinn::Connection, Ctl)> {
+    let mut dials: FuturesUnordered<_> = candidates
         .iter()
         .filter_map(|a| ep.connect_with(cc.clone(), *a, "p2ps").ok())
         .collect();
     let mut handshakes = FuturesUnordered::new();
+    let mut streams = FuturesUnordered::new();
+    let ctl = |c: quinn::Connection| async move {
+        let s = c.accept_bi().await.ok()?;
+        Some((c, s))
+    };
     loop {
         tokio::select! {
             inc = ep.accept() => handshakes.push(inc?.into_future()),
             Some(r) = handshakes.next(), if !handshakes.is_empty() => {
-                if let Ok(conn) = r {
-                    return Some(conn);
+                if let Ok(c) = r {
+                    streams.push(ctl(c));
                 }
             }
-            Some(_) = punches.next(), if !punches.is_empty() => {}
+            Some(r) = dials.next(), if !dials.is_empty() => {
+                if let Ok(c) = r {
+                    streams.push(ctl(c));
+                }
+            }
+            Some(r) = streams.next(), if !streams.is_empty() => {
+                if r.is_some() {
+                    return r;
+                }
+            }
         }
     }
 }

@@ -22,8 +22,8 @@ pub use net::{
     AppError, PeerInfo, Rendezvous, Room, bind_endpoint, local_candidate, rendezvous_connect,
     rendezvous_create, rendezvous_join,
 };
-pub use punch::establish;
-pub use transfer::{Ctrl, Progress, recv_files, send_files};
+pub use punch::{Ctl, Inbound, dial_receiver, reach_sender};
+pub use transfer::{Ctrl, Progress, recv_files, recv_files_on, send_files};
 
 /// `peer` numbers the other sides of a job in join order; a receive job has only peer 0.
 #[derive(Debug, Clone, PartialEq)]
@@ -86,13 +86,15 @@ impl Throttle {
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
+/// `finish` closes the room to new receivers; transfers already started run to their end.
 pub async fn send(
     invite: Invite,
     inputs: Vec<PathBuf>,
     capacity: Capacity,
+    finish: Arc<tokio::sync::Notify>,
     ev: mpsc::Sender<Event>,
 ) {
-    if let Err(e) = send_inner(invite, inputs, capacity, &ev).await {
+    if let Err(e) = send_inner(invite, inputs, capacity, &finish, &ev).await {
         let _ = ev.send(Event::Failed(e.to_string()));
     }
 }
@@ -126,6 +128,7 @@ async fn send_inner(
     invite: Invite,
     inputs: Vec<PathBuf>,
     capacity: Capacity,
+    finish: &tokio::sync::Notify,
     ev: &mpsc::Sender<Event>,
 ) -> Result<(), AppError> {
     let pev = ev.clone();
@@ -165,20 +168,37 @@ async fn send_inner(
     };
     let _ = ev.send(Event::Code(ticket.encode()));
     let _ = ev.send(Event::Waiting);
+    let inbound = Arc::new(Inbound::listen(&ep, &me)?);
     let mut tasks = tokio::task::JoinSet::new();
+    let mut room_err = None;
     // A lost server connection only ends the wait for more receivers; started transfers go on.
     for idx in 0.. {
-        let Ok(Some(peer)) = room.next_peer().await else {
-            break;
+        let next = tokio::select! {
+            p = room.next_peer() => p,
+            () = finish.notified() => break,
         };
-        let (ep, me, batch, ev) = (ep.clone(), me.clone(), batch.clone(), ev.clone());
+        let peer = match next {
+            Ok(Some(p)) => p,
+            Ok(None) => break,
+            Err(e) => {
+                room_err = Some(e);
+                break;
+            }
+        };
+        let (ep, me, batch, ev, inbound) = (
+            ep.clone(),
+            me.clone(),
+            batch.clone(),
+            ev.clone(),
+            inbound.clone(),
+        );
         tasks.spawn(async move {
             let _ = ev.send(Event::Paired {
                 peer: idx,
                 name: peer.name.clone(),
             });
             let _ = ev.send(Event::Connecting(idx));
-            let r = serve_peer(&ep, &me, &key, &peer, &batch, idx, &ev).await;
+            let r = serve_peer(&ep, &me, &key, &peer, &inbound, &batch, idx, &ev).await;
             let _ = ev.send(match &r {
                 Ok(()) => Event::PeerDone(idx),
                 Err(e) => Event::PeerFailed(idx, e.to_string()),
@@ -203,20 +223,24 @@ async fn send_inner(
             Ok(())
         }
         (false, Some(e)) => Err(e),
-        (false, None) => Err(anyhow::anyhow!("Kimse katılmadı.").into()),
+        (false, None) => {
+            Err(room_err.unwrap_or_else(|| anyhow::anyhow!("Kimse katılmadı.").into()))
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_peer(
     ep: &quinn::Endpoint,
     me: &Identity,
     key: &[u8; 32],
     peer: &PeerInfo,
+    inbound: &Inbound,
     batch: &Batch,
     idx: usize,
     ev: &mpsc::Sender<Event>,
 ) -> Result<(), AppError> {
-    let conn = establish(ep, Role::Sender, me, key, peer).await?;
+    let conn = dial_receiver(ep, me, key, peer, inbound).await?;
     let throttle = Throttle::new();
     send_files(&conn, &batch.entries, &batch.sources, |p| {
         if throttle.ready(p.done, p.total) {
@@ -249,9 +273,9 @@ async fn receive_inner(
         name: peer.name.clone(),
     });
     let _ = ev.send(Event::Connecting(0));
-    let conn = establish(&ep, Role::Receiver, &me, &key, &peer).await?;
+    let (conn, ctl) = reach_sender(&ep, &me, &key, &peer).await?;
     let throttle = Throttle::new();
-    let finals = recv_files(&conn, &dest, |p| {
+    let finals = recv_files_on(&conn, ctl, &dest, |p| {
         if throttle.ready(p.done, p.total) {
             let _ = ev.send(Event::Transfer(0, p));
         }

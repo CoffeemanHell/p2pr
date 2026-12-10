@@ -29,7 +29,13 @@ The server listens on UDP 7700, which must be open in the firewall. `deploy/nfta
 
 ```sh
 sudo -u p2ps p2ps-server token add alice --public p2p.example.org:7700
+sudo systemctl reload p2ps
 sudo -u p2ps p2ps-server token list
+```
+
+To revoke a token:
+
+```sh
 sudo -u p2ps p2ps-server token revoke alice
 sudo systemctl reload p2ps
 ```

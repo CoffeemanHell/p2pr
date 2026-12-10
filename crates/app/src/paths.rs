@@ -65,7 +65,8 @@ pub fn sanitize_published(rel: &str) -> Option<PathBuf> {
 }
 
 fn sanitize_with(rel: &str, last_max: usize) -> Option<PathBuf> {
-    if rel.len() > MAX_PATH_BYTES || rel.split('/').count() > MAX_DEPTH {
+    let suffix_room = last_max - MAX_COMPONENT_BYTES;
+    if rel.len() > MAX_PATH_BYTES + suffix_room || rel.split('/').count() > MAX_DEPTH {
         return None;
     }
     let mut out = PathBuf::new();
@@ -208,9 +209,9 @@ pub fn publish(from: &Path, target: &Path) -> std::io::Result<PathBuf> {
 /// Cross-device, or a filesystem without hard links (FAT, exFAT: EPERM on Unix,
 /// ERROR_INVALID_FUNCTION on Windows).
 fn links_unavailable(e: &std::io::Error) -> bool {
-    use std::io::ErrorKind::{CrossesDevices, PermissionDenied, Unsupported};
-    matches!(e.kind(), CrossesDevices | Unsupported | PermissionDenied)
-        || e.raw_os_error() == Some(1)
+    use std::io::ErrorKind::{CrossesDevices, Unsupported};
+    // EPERM on Unix and ERROR_INVALID_FUNCTION on Windows are both 1; access denied is not.
+    matches!(e.kind(), CrossesDevices | Unsupported) || e.raw_os_error() == Some(1)
 }
 
 /// Copies `src` into `dst`, which must not exist yet; the file written is the one created here.
@@ -273,6 +274,13 @@ mod tests {
         assert!(sanitize(&format!("d/{suffixed}")).is_none());
         assert!(sanitize_published(&format!("d/{suffixed}")).is_some());
         assert!(sanitize_published(&format!("{}/x", "a".repeat(241))).is_none());
+        let dirs = vec!["d".repeat(200); 20].join("/");
+        let at_limit = format!("{dirs}/{}", "f".repeat(MAX_PATH_BYTES - dirs.len() - 1));
+        assert_eq!(at_limit.len(), MAX_PATH_BYTES);
+        assert!(sanitize(&at_limit).is_some());
+        let grown = format!("{at_limit} (1)");
+        assert!(sanitize(&grown).is_none());
+        assert!(sanitize_published(&grown).is_some());
         for bad in ["../x", "/etc/passwd", "d/../x", "", &"a".repeat(256)] {
             assert!(sanitize_published(bad).is_none(), "{bad}");
         }
@@ -340,8 +348,9 @@ mod tests {
     fn copy_fallback_only_when_links_are_unavailable() {
         use std::io::{Error, ErrorKind};
         assert!(links_unavailable(&Error::from(ErrorKind::CrossesDevices)));
-        assert!(links_unavailable(&Error::from(ErrorKind::PermissionDenied)));
         assert!(links_unavailable(&Error::from_raw_os_error(1)));
+        let access_denied = if cfg!(windows) { 5 } else { 13 };
+        assert!(!links_unavailable(&Error::from_raw_os_error(access_denied)));
         for k in [
             ErrorKind::NotFound,
             ErrorKind::StorageFull,
