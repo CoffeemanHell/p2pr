@@ -831,6 +831,32 @@ mod transfer {
         assert_eq!(std::fs::read(dest.join("a")).unwrap(), b"hello");
     }
 
+    #[tokio::test]
+    async fn receive_survives_removal_of_the_empty_staging_directory() {
+        let dest = tempdir();
+        let (s, r) = direct().await;
+        let entry = Entry {
+            path: "a".into(),
+            size: 5,
+            hash: b3(b"hello"),
+        };
+        let sender = async {
+            let (_send, _recv, offsets) = raw_sender(&s, vec![entry]).await;
+            assert_eq!(offsets, [0]);
+            p2ps::transfer::clear_staging(&dest);
+            assert!(!dest.join(STAGING_DIR).exists());
+            raw_stream(&s, 0, 0, b"hello").await;
+            s.closed().await
+        };
+        let receiver = async {
+            let res = recv_files(&r, &dest, |_| {}).await;
+            r.close(0u32.into(), b"");
+            res
+        };
+        let (res, _) = tokio::join!(receiver, sender);
+        assert_eq!(res.unwrap(), [dest.join("a")]);
+    }
+
     /// The longest manifest path the platform can create: Linux caps absolute paths at 4095 bytes,
     /// so only Windows reaches the 4096-byte manifest limit; elsewhere the name is at its limit.
     fn longest_path() -> String {

@@ -251,12 +251,11 @@ async fn recv_inner(
         .iter()
         .map(|k| staging.join(format!("{k}.done")))
         .collect();
-    let lock_of = |i: usize| staging.join(format!("{}.lock", keys[i]));
     // A partial file is locked before its offset is read, so clear_staging cannot remove it meanwhile.
     let mut held: Vec<Option<EntryLock>> = Vec::with_capacity(entries.len());
     for (i, part) in parts.iter().enumerate() {
         held.push(if std::fs::symlink_metadata(part).is_ok() {
-            Some(lock_entry(&lock_of(i)).map_err(|e| fail(conn, &e))?)
+            Some(lock_staged(dest, &keys[i]).map_err(|e| fail(conn, &e))?)
         } else {
             None
         });
@@ -317,7 +316,7 @@ async fn recv_inner(
         let part = &parts[index];
         let _lock = match held[index].take() {
             Some(l) => l,
-            None => lock_entry(&lock_of(index)).map_err(|e| fail(conn, &e))?,
+            None => lock_staged(dest, &keys[index]).map_err(|e| fail(conn, &e))?,
         };
         let mut f = if offset == 0 {
             tokio::fs::File::from_std(create_fresh(part)?)
@@ -399,6 +398,20 @@ impl Drop for EntryLock {
         drop(self.file.take());
         let _ = std::fs::remove_file(&self.path);
         drop(self.file.take());
+    }
+}
+
+/// Locks an entry of `dest`, recreating the staging directory: another client removes it whenever it
+/// is empty. Once the lock file exists the directory stays.
+fn lock_staged(dest: &Path, key: &str) -> Result<EntryLock, String> {
+    let mut tries = 0;
+    loop {
+        let staging = staging_dir(dest).map_err(|e| format!("{e:#}"))?;
+        tries += 1;
+        match lock_entry(&staging.join(format!("{key}.lock"))) {
+            Err(_) if tries < 10 && !staging.exists() => {}
+            r => return r,
+        }
     }
 }
 
