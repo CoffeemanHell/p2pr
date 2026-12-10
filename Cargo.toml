@@ -19,7 +19,7 @@ rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"]
 ring = "0.17"
 blake3 = { version = "1.8", features = ["rayon"] }
 serde = { version = "1.0", features = ["derive"] }
-postcard = { version = "1.2", features = ["use-std"] }
+postcard = { version = "1.2", default-features = false, features = ["use-std"] }
 data-encoding = "2.11"
 socket2 = "0.6"
 anyhow = "1.0"
