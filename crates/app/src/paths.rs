@@ -191,8 +191,7 @@ pub fn publish(from: &Path, target: &Path) -> std::io::Result<PathBuf> {
     loop {
         let cand = unique_path(target);
         let placed = match std::fs::hard_link(from, &cand) {
-            // Cross-device or no hard links (FAT, exFAT): copy instead.
-            Err(e) if e.kind() != AlreadyExists => copy_new(from, &cand),
+            Err(e) if links_unavailable(&e) => copy_new(from, &cand),
             r => r,
         };
         match placed {
@@ -204,6 +203,14 @@ pub fn publish(from: &Path, target: &Path) -> std::io::Result<PathBuf> {
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Cross-device, or a filesystem without hard links (FAT, exFAT: EPERM on Unix,
+/// ERROR_INVALID_FUNCTION on Windows).
+fn links_unavailable(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{CrossesDevices, PermissionDenied, Unsupported};
+    matches!(e.kind(), CrossesDevices | Unsupported | PermissionDenied)
+        || e.raw_os_error() == Some(1)
 }
 
 /// Copies `src` into `dst`, which must not exist yet; the file written is the one created here.
@@ -218,30 +225,11 @@ fn fill_new(input: &mut impl std::io::Read, src: &Path, dst: &Path) -> std::io::
         .open(dst)?;
     let r = copy_mark(src, dst).and_then(|()| std::io::copy(input, &mut out).map(drop));
     if r.is_err() {
-        remove_if_same(&out, dst);
+        // Emptying through our own handle cannot touch a file someone else put at `dst`;
+        // removing by path could, so the empty file stays.
+        let _ = out.set_len(0);
     }
     r
-}
-
-/// Removes `p` only while it is still the file behind `f`.
-fn remove_if_same(f: &std::fs::File, p: &Path) {
-    if let (Ok(a), Ok(b)) = (f.metadata(), std::fs::symlink_metadata(p))
-        && same_file(&a, &b)
-    {
-        let _ = std::fs::remove_file(p);
-    }
-}
-
-#[cfg(unix)]
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    a.dev() == b.dev() && a.ino() == b.ino()
-}
-
-#[cfg(windows)]
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    a.creation_time() == b.creation_time() && a.file_size() == b.file_size()
 }
 
 #[cfg(windows)]
@@ -319,12 +307,13 @@ mod tests {
     }
 
     #[test]
-    fn failed_copy_removes_only_its_own_file() {
+    fn failed_copy_never_touches_the_path() {
         let dir = std::env::temp_dir().join(format!("p2ps-fill-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (src, dst) = (dir.join("src"), dir.join("dst"));
         assert!(fill_new(&mut Failing(None), &src, &dst).is_err());
-        assert!(!dst.exists());
+        assert_eq!(std::fs::metadata(&dst).unwrap().len(), 0);
+        std::fs::remove_file(&dst).unwrap();
         #[cfg(unix)]
         {
             assert!(fill_new(&mut Failing(Some(&dst)), &src, &dst).is_err());
@@ -345,6 +334,21 @@ mod tests {
         let mark = std::fs::read_to_string(format!("{}:Zone.Identifier", dst.display())).unwrap();
         assert!(mark.contains("ZoneId=3"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn copy_fallback_only_when_links_are_unavailable() {
+        use std::io::{Error, ErrorKind};
+        assert!(links_unavailable(&Error::from(ErrorKind::CrossesDevices)));
+        assert!(links_unavailable(&Error::from(ErrorKind::PermissionDenied)));
+        assert!(links_unavailable(&Error::from_raw_os_error(1)));
+        for k in [
+            ErrorKind::NotFound,
+            ErrorKind::StorageFull,
+            ErrorKind::AlreadyExists,
+        ] {
+            assert!(!links_unavailable(&Error::from(k)), "{k:?}");
+        }
     }
 
     #[test]
