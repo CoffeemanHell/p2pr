@@ -55,14 +55,14 @@ pub(crate) struct Socket {
     owner: u32,
 }
 
-pub(crate) fn bind(path: &Path) -> anyhow::Result<Socket> {
+pub(crate) async fn bind(path: &Path) -> anyhow::Result<Socket> {
     let lock = open_lock(path)?;
     lock.try_lock()
         .with_context(|| format!("{} is in use", path.display()))?;
-    let inner = || {
+    let inner = async {
         if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
             // Another program may listen here without our lock.
-            match std::os::unix::net::UnixStream::connect(path) {
+            match UnixStream::connect(path).await {
                 Ok(_) => return Err(ErrorKind::AddrInUse.into()),
                 Err(e) if e.kind() == ErrorKind::ConnectionRefused => std::fs::remove_file(path)?,
                 Err(e) => return Err(e),
@@ -72,7 +72,7 @@ pub(crate) fn bind(path: &Path) -> anyhow::Result<Socket> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         Ok::<_, std::io::Error>((l, std::fs::metadata(path)?.uid()))
     };
-    let (listener, owner) = inner().with_context(|| path.display().to_string())?;
+    let (listener, owner) = inner.await.with_context(|| path.display().to_string())?;
     Ok(Socket {
         listener,
         _lock: lock,
@@ -134,32 +134,46 @@ mod tests {
     #[tokio::test]
     async fn only_a_stale_socket_is_replaced() {
         let path = tempdir().join("s.sock");
-        let first = bind(&path).unwrap();
-        assert!(bind(&path).is_err());
+        let first = bind(&path).await.unwrap();
+        assert!(bind(&path).await.is_err());
         assert!(UnixStream::connect(&path).await.is_ok());
         drop(first);
         assert!(path.exists());
-        bind(&path).unwrap();
+        bind(&path).await.unwrap();
     }
 
     #[tokio::test]
     async fn live_socket_of_another_program_is_kept() {
         let path = tempdir().join("s.sock");
         let _other = UnixListener::bind(&path).unwrap();
-        assert!(bind(&path).is_err());
+        assert!(bind(&path).await.is_err());
         assert!(UnixStream::connect(&path).await.is_ok());
 
         let mode = std::fs::Permissions::from_mode;
         std::fs::set_permissions(&path, mode(0)).unwrap();
-        assert!(bind(&path).is_err());
+        assert!(bind(&path).await.is_err());
         std::fs::set_permissions(&path, mode(0o600)).unwrap();
         assert!(UnixStream::connect(&path).await.is_ok());
     }
 
     #[tokio::test]
+    async fn busy_socket_does_not_stall_startup() {
+        let path = tempdir().join("s.sock");
+        let other = tokio::net::UnixSocket::new_stream().unwrap();
+        other.bind(&path).unwrap();
+        let _other = other.listen(0).unwrap();
+        let mut queue = Vec::new();
+        while let Ok(s) = UnixStream::connect(&path).await {
+            queue.push(s);
+        }
+        assert!(bind(&path).await.is_err());
+        assert!(path.exists());
+    }
+
+    #[tokio::test]
     async fn other_users_get_no_answer() {
         let path = tempdir().join("s.sock");
-        let mut socket = bind(&path).unwrap();
+        let mut socket = bind(&path).await.unwrap();
         if socket.owner == 0 {
             return;
         }

@@ -57,7 +57,7 @@ struct State {
 }
 
 pub async fn run(cfg: ServerConfig, reload: impl Stream<Item = ()> + Unpin) -> anyhow::Result<()> {
-    let (ep, state) = start(cfg)?;
+    let (ep, state) = start(cfg).await?;
     info!("event=start addr={}", ep.local_addr()?);
     serve(ep, state, reload).await;
     Ok(())
@@ -67,7 +67,7 @@ pub async fn spawn_for_test(
     cfg: ServerConfig,
 ) -> anyhow::Result<(SocketAddr, [u8; 32], ReloadHandle)> {
     let pin = load_or_create_identity(&cfg.state_dir)?.fp;
-    let (ep, state) = start(cfg)?;
+    let (ep, state) = start(cfg).await?;
     let addr = ep.local_addr()?;
     let (tx, rx) = mpsc::unbounded_channel();
     let reload =
@@ -76,7 +76,7 @@ pub async fn spawn_for_test(
     Ok((addr, pin, ReloadHandle(tx)))
 }
 
-fn start(cfg: ServerConfig) -> anyhow::Result<(quinn::Endpoint, Arc<State>)> {
+async fn start(cfg: ServerConfig) -> anyhow::Result<(quinn::Endpoint, Arc<State>)> {
     if cfg.source_url.is_empty() {
         bail!("--source-url is required");
     }
@@ -103,15 +103,15 @@ fn start(cfg: ServerConfig) -> anyhow::Result<(quinn::Endpoint, Arc<State>)> {
     });
     #[cfg(unix)]
     if let Some(path) = cfg.status {
-        open_status(&path, ep.local_addr()?, &state);
+        open_status(&path, ep.local_addr()?, &state).await;
     }
     Ok((ep, state))
 }
 
 #[cfg(unix)]
-fn open_status(path: &std::path::Path, listen: SocketAddr, state: &Arc<State>) {
+async fn open_status(path: &std::path::Path, listen: SocketAddr, state: &Arc<State>) {
     use crate::status::{Reply, Request, Status, bind, serve};
-    let socket = match bind(path) {
+    let socket = match bind(path).await {
         Ok(s) => s,
         Err(e) => return tracing::warn!("event=status error={e:#}"),
     };
@@ -485,18 +485,18 @@ mod tests {
     #[test]
     fn waiting_reload_reads_the_latest_tokens() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let _guard = rt.enter();
         let dir = tempdir();
         let tokens = dir.join("tokens");
         let token = add_token(&tokens, "ali").unwrap();
-        let (_ep, state) = start(ServerConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            state_dir: dir,
-            tokens: tokens.clone(),
-            source_url: "x".into(),
-            status: None,
-        })
-        .unwrap();
+        let (_ep, state) = rt
+            .block_on(start(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                state_dir: dir,
+                tokens: tokens.clone(),
+                source_url: "x".into(),
+                status: None,
+            }))
+            .unwrap();
         let held = state.tokens.lock().unwrap();
         std::thread::scope(|s| {
             s.spawn(|| reload_tokens(&state).unwrap());
