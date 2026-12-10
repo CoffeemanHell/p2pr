@@ -2,7 +2,7 @@
 use std::{
     fs::File,
     net::{IpAddr, SocketAddr},
-    os::unix::fs::{FileTypeExt, PermissionsExt},
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::Path,
     time::Duration,
 };
@@ -51,6 +51,7 @@ pub(crate) struct Socket {
     listener: UnixListener,
     /// Held while the socket is in use; without a holder the socket file is stale.
     _lock: File,
+    owner: u32,
 }
 
 pub(crate) fn bind(path: &Path) -> anyhow::Result<Socket> {
@@ -63,11 +64,13 @@ pub(crate) fn bind(path: &Path) -> anyhow::Result<Socket> {
         }
         let l = UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        Ok::<_, std::io::Error>(l)
+        Ok::<_, std::io::Error>((l, std::fs::metadata(path)?.uid()))
     };
+    let (listener, owner) = inner().with_context(|| path.display().to_string())?;
     Ok(Socket {
-        listener: inner().with_context(|| path.display().to_string())?,
+        listener,
         _lock: lock,
+        owner,
     })
 }
 
@@ -78,6 +81,13 @@ pub(crate) async fn serve(socket: Socket, answer: impl Fn(Request) -> Reply) {
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         };
+        // The file mode is set after binding, so a client may have connected before it applied.
+        if !s
+            .peer_cred()
+            .is_ok_and(|c| c.uid() == 0 || c.uid() == socket.owner)
+        {
+            continue;
+        }
         let _ = tokio::time::timeout(TIMEOUT, async {
             let (req, _) = read_msg(&mut s, MAX_MSG).await?;
             write_big(&mut s, &answer(req)).await
@@ -124,5 +134,17 @@ mod tests {
         drop(first);
         assert!(path.exists());
         bind(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn other_users_get_no_answer() {
+        let path = tempdir().join("s.sock");
+        let mut socket = bind(&path).unwrap();
+        if socket.owner == 0 {
+            return;
+        }
+        socket.owner += 1;
+        tokio::spawn(serve(socket, |_| Reply::Reload(Ok(0))));
+        assert!(reload(&path).await.is_err());
     }
 }
