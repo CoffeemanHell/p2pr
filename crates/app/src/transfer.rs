@@ -359,20 +359,27 @@ async fn recv_inner(
 
 struct EntryLock {
     path: PathBuf,
-    _file: std::fs::File,
+    file: Option<std::fs::File>,
 }
 
 impl Drop for EntryLock {
     fn drop(&mut self) {
+        // Windows cannot delete the file while our handle, opened without delete sharing, is open;
+        // elsewhere unlinking first keeps the path locked until it is gone.
+        #[cfg(windows)]
+        drop(self.file.take());
         let _ = std::fs::remove_file(&self.path);
+        drop(self.file.take());
     }
 }
 
 fn lock_entry(path: &Path) -> Result<EntryLock, String> {
-    let f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(false);
+    // Without delete sharing an open lock file cannot be unlinked, so a lock always guards its path.
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut opts, 0x1 | 0x2);
+    let f = opts
         .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     match f.try_lock() {
@@ -380,28 +387,25 @@ fn lock_entry(path: &Path) -> Result<EntryLock, String> {
         Ok(()) if !still_at(&f, path) => Err(BUSY.into()),
         Ok(()) => Ok(EntryLock {
             path: path.to_path_buf(),
-            _file: f,
+            file: Some(f),
         }),
         Err(std::fs::TryLockError::WouldBlock) => Err(BUSY.into()),
         Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
     }
 }
 
+#[cfg(unix)]
 fn still_at(f: &std::fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
     let (Ok(a), Ok(b)) = (f.metadata(), std::fs::symlink_metadata(path)) else {
         return false;
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        a.dev() == b.dev() && a.ino() == b.ino()
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        // Name tunnelling gives a recreated file the old creation time, but not the old write time.
-        a.creation_time() == b.creation_time() && a.last_write_time() == b.last_write_time()
-    }
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(windows)]
+fn still_at(_: &std::fs::File, _: &Path) -> bool {
+    true
 }
 
 /// Deletes the resume data under `dest` that no running receive holds.
@@ -447,17 +451,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lock_on_an_unlinked_file_is_refused() {
+    fn a_held_lock_always_guards_its_path() {
         let dir = std::env::temp_dir().join(format!("p2ps-lock-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("k.lock");
-        let f = std::fs::File::create(&p).unwrap();
-        assert!(still_at(&f, &p));
-        std::fs::remove_file(&p).unwrap();
-        assert!(!still_at(&f, &p));
-        std::fs::File::create(&p).unwrap();
-        assert!(!still_at(&f, &p));
-        drop(f);
+        let held = lock_entry(&p).unwrap();
+        let f = held.file.as_ref().unwrap();
+        assert!(still_at(f, &p));
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&p).unwrap();
+            assert!(!still_at(f, &p));
+            std::fs::File::create(&p).unwrap();
+            assert!(!still_at(f, &p));
+        }
+        #[cfg(windows)]
+        assert!(std::fs::remove_file(&p).is_err());
+        drop(held);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
