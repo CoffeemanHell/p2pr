@@ -15,6 +15,7 @@ use tokio::sync::oneshot;
 use crate::net::{AppError, PeerInfo};
 
 pub const PUNCH_TIMEOUT: Duration = Duration::from_secs(15);
+const REDIAL_PAUSE: Duration = Duration::from_millis(250);
 
 /// The control stream the sender opens on the connection it chose.
 pub type Ctl = (quinn::SendStream, quinn::RecvStream);
@@ -105,12 +106,6 @@ pub async fn dial_receiver(
     let (tx, rx) = oneshot::channel();
     inbound.waiting.lock().unwrap().insert(peer.offer.fp, tx);
     let _expected = Expected(inbound, peer.offer.fp);
-    let out = async {
-        match connect_any(ep, &cc, &candidates).await {
-            Some(c) => c,
-            None => std::future::pending().await,
-        }
-    };
     let inb = async {
         match rx.await {
             Ok(c) => c,
@@ -119,7 +114,7 @@ pub async fn dial_receiver(
     };
     let first = async {
         tokio::select! {
-            c = out => c,
+            Some(c) = connect_any(ep, &cc, &candidates) => c,
             c = inb => c,
         }
     };
@@ -164,7 +159,17 @@ async fn chosen(
 ) -> Option<(quinn::Connection, Ctl)> {
     let mut dials: FuturesUnordered<_> = candidates
         .iter()
-        .filter_map(|a| ep.connect_with(cc.clone(), *a, "p2ps").ok())
+        .map(|a| async move {
+            // The sender may reject us after our side of the handshake completes, until it has
+            // learned of us from the server; only its control stream proves admission.
+            loop {
+                let c = dial(ep, cc, *a).await;
+                if let Ok(s) = c.accept_bi().await {
+                    return (c, s);
+                }
+                tokio::time::sleep(REDIAL_PAUSE).await;
+            }
+        })
         .collect();
     let mut handshakes = FuturesUnordered::new();
     let mut streams = FuturesUnordered::new();
@@ -180,11 +185,7 @@ async fn chosen(
                     streams.push(ctl(c));
                 }
             }
-            Some(r) = dials.next(), if !dials.is_empty() => {
-                if let Ok(c) = r {
-                    streams.push(ctl(c));
-                }
-            }
+            Some(r) = dials.next() => return Some(r),
             Some(r) = streams.next(), if !streams.is_empty() => {
                 if r.is_some() {
                     return r;
@@ -199,14 +200,22 @@ async fn connect_any(
     cc: &quinn::ClientConfig,
     candidates: &[SocketAddr],
 ) -> Option<quinn::Connection> {
-    let mut attempts: FuturesUnordered<_> = candidates
-        .iter()
-        .filter_map(|a| ep.connect_with(cc.clone(), *a, "p2ps").ok())
-        .collect();
-    while let Some(r) = attempts.next().await {
-        if let Ok(conn) = r {
-            return Some(conn);
+    let mut attempts: FuturesUnordered<_> = candidates.iter().map(|a| dial(ep, cc, *a)).collect();
+    attempts.next().await
+}
+
+/// Dials `addr` until a handshake completes; callers bound it with `PUNCH_TIMEOUT`.
+async fn dial(
+    ep: &quinn::Endpoint,
+    cc: &quinn::ClientConfig,
+    addr: SocketAddr,
+) -> quinn::Connection {
+    loop {
+        if let Ok(connecting) = ep.connect_with(cc.clone(), addr, "p2ps")
+            && let Ok(conn) = connecting.await
+        {
+            return conn;
         }
+        tokio::time::sleep(REDIAL_PAUSE).await;
     }
-    None
 }

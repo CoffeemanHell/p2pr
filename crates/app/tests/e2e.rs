@@ -168,6 +168,25 @@ async fn connects_when_only_the_sender_can_dial() {
 }
 
 #[tokio::test]
+async fn receiver_dials_again_after_an_early_rejection() {
+    let n = net().await;
+    let (mut s, r, key) = pair(&n, false).await;
+    hide(&mut s.peer);
+    let inbound = Inbound::listen(&s.ep, &s.id).unwrap();
+    let sender = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let conn = dial_receiver(&s.ep, &s.id, &key, &s.peer, &inbound)
+            .await
+            .unwrap();
+        let (mut w, _) = conn.open_bi().await.unwrap();
+        w.write_all(b"hi").await.unwrap();
+        conn
+    };
+    let (_conn, res) = tokio::join!(sender, reach_sender(&r.ep, &r.id, &key, &r.peer));
+    assert!(res.is_ok());
+}
+
+#[tokio::test]
 async fn sender_refuses_receivers_it_does_not_expect() {
     let n = net().await;
     let (s, r, key) = pair(&n, false).await;
