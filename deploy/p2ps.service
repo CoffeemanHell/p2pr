@@ -12,6 +12,7 @@ Restart=on-failure
 StateDirectory=p2ps
 StateDirectoryMode=0700
 LogsDirectory=p2ps
+LogsDirectoryMode=0750
 StandardOutput=append:/var/log/p2ps/p2ps.log
 StandardError=append:/var/log/p2ps/p2ps.log
 ReadOnlyPaths=/etc/p2ps
