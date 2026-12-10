@@ -1,5 +1,7 @@
 # Build and setup
 
+Prebuilt binaries and their SHA-256 sums are attached to each [release](https://github.com/CoffeemanHell/p2pr/releases): the client for Linux and Windows (x86_64), the server for Linux (x86_64 and ARM64).
+
 ## Build
 
 Requires Rust 1.95 or later.
@@ -18,6 +20,7 @@ sudo install -d -o p2ps -g p2ps -m 0700 /etc/p2ps /var/lib/p2ps
 sudo install -m 0644 deploy/p2ps.service /etc/systemd/system/
 sudo install -m 0644 deploy/logrotate-p2ps /etc/logrotate.d/p2ps
 sudo install -m 0644 deploy/tmpfiles-p2ps.conf /etc/tmpfiles.d/p2ps.conf
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/p2ps.conf
 sudo systemctl enable --now p2ps
 ```
 
