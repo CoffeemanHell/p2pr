@@ -233,10 +233,12 @@ pub fn server_config(
 
 pub fn peer_transport() -> quinn::TransportConfig {
     const WINDOW: u32 = 64 << 20;
+    // Unacknowledged data is buffered per connection, and a sender may serve several receivers.
+    const SEND_WINDOW: u64 = 16 << 20;
     let mut t = quinn::TransportConfig::default();
     t.receive_window(WINDOW.into())
         .stream_receive_window(WINDOW.into())
-        .send_window(WINDOW.into())
+        .send_window(SEND_WINDOW)
         .keep_alive_interval(Some(Duration::from_secs(5)))
         .max_idle_timeout(Some(
             Duration::from_secs(30)

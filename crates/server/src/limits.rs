@@ -5,6 +5,8 @@ use std::{
 };
 
 pub const MAX_KEYS: usize = 100_000;
+/// Address groups that do not fit in a full table share this one entry, as in the nftables rules.
+const UNTRACKED: IpAddr = IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
 const HOUR: Duration = Duration::from_secs(3600);
 const MINUTE: Duration = Duration::from_secs(60);
 pub const ROOMS_PER_HOUR: u32 = 30;
@@ -81,36 +83,43 @@ impl Limits {
     /// Counts a join that named no live room; false once the address group is over its quota.
     pub fn note_failed_join(&mut self, ip: IpAddr, now: Instant) -> bool {
         self.key(ip)
-            .is_some_and(|k| k.failed_joins.hit(now, HOUR, FAILED_JOINS_PER_HOUR))
+            .1
+            .failed_joins
+            .hit(now, HOUR, FAILED_JOINS_PER_HOUR)
     }
 
     pub fn join_blocked(&mut self, ip: IpAddr, now: Instant) -> bool {
         self.key(ip)
-            .is_none_or(|k| k.failed_joins.exceeded(now, HOUR, FAILED_JOINS_PER_HOUR))
+            .1
+            .failed_joins
+            .exceeded(now, HOUR, FAILED_JOINS_PER_HOUR)
     }
 
     pub fn allow_handshake(&mut self, ip: IpAddr, now: Instant) -> bool {
-        let Some(k) = self.key(ip) else { return false };
+        let k = self.key(ip).1;
         !k.failed_hello.exceeded(now, MINUTE, FAILED_HELLO_PER_MIN)
             && k.handshakes.hit(now, MINUTE, HANDSHAKES_PER_MIN)
     }
 
     pub fn note_failed_hello(&mut self, ip: IpAddr, now: Instant) -> bool {
         self.key(ip)
-            .is_some_and(|k| k.failed_hello.hit(now, MINUTE, FAILED_HELLO_PER_MIN))
+            .1
+            .failed_hello
+            .hit(now, MINUTE, FAILED_HELLO_PER_MIN)
     }
 
-    pub fn begin_unauth(&mut self, ip: IpAddr) -> bool {
-        let Some(k) = self.key(ip) else { return false };
+    /// Returns the entry charged, to be passed back to `end_unauth`.
+    pub fn begin_unauth(&mut self, ip: IpAddr) -> Option<IpAddr> {
+        let (slot, k) = self.key(ip);
         if k.unauth >= UNAUTH_PER_KEY {
-            return false;
+            return None;
         }
         k.unauth += 1;
-        true
+        Some(slot)
     }
 
-    pub fn end_unauth(&mut self, ip: IpAddr) {
-        if let Some(k) = self.keys.get_mut(&limit_key(ip)) {
+    pub fn end_unauth(&mut self, slot: IpAddr) {
+        if let Some(k) = self.keys.get_mut(&slot) {
             k.unauth = k.unauth.saturating_sub(1);
         }
     }
@@ -125,12 +134,12 @@ impl Limits {
         self.tokens.retain(|_, t| !t.rooms.expired(now, HOUR));
     }
 
-    fn key(&mut self, ip: IpAddr) -> Option<&mut KeyState> {
-        let key = limit_key(ip);
+    fn key(&mut self, ip: IpAddr) -> (IpAddr, &mut KeyState) {
+        let mut key = limit_key(ip);
         if !self.keys.contains_key(&key) && self.keys.len() >= MAX_KEYS {
-            return None;
+            key = UNTRACKED;
         }
-        Some(self.keys.entry(key).or_default())
+        (key, self.keys.entry(key).or_default())
     }
 
     fn token(&mut self, token: &str) -> &mut TokenState {
@@ -207,23 +216,35 @@ mod tests {
         let mut l = Limits::default();
         let t = Instant::now();
         for i in 0..MAX_KEYS as u32 {
-            assert!(l.allow_handshake(IpAddr::V4(i.into()), t));
+            assert!(l.note_failed_join(IpAddr::V4(i.into()), t));
         }
-        assert!(!l.allow_handshake(IpAddr::V4(u32::MAX.into()), t));
-        assert!(l.allow_handshake(IpAddr::V4(0u32.into()), t));
-        l.gc(t + Duration::from_secs(120));
-        assert!(l.allow_handshake(IpAddr::V4(u32::MAX.into()), t + Duration::from_secs(120)));
+        // Untracked groups share one quota instead of being locked out for the hour.
+        let late = |i: u32| IpAddr::V4((u32::MAX - i).into());
+        for i in 0..FAILED_JOINS_PER_HOUR {
+            assert!(!l.join_blocked(late(i), t));
+            assert!(l.note_failed_join(late(i), t));
+        }
+        assert!(l.join_blocked(late(99), t));
+        assert!(!l.join_blocked(IpAddr::V4(0u32.into()), t));
+        assert_eq!(l.keys.len(), MAX_KEYS + 1);
+        let slot = l.begin_unauth(late(1)).unwrap();
+        assert_eq!(slot, UNTRACKED);
+        l.gc(t + Duration::from_secs(3601));
+        l.end_unauth(slot);
+        assert!(!l.join_blocked(late(0), t + Duration::from_secs(3601)));
     }
 
     #[test]
     fn unauth_concurrency_per_key() {
         let mut l = Limits::default();
         let ip: IpAddr = "203.0.113.1".parse().unwrap();
+        let mut slot = None;
         for _ in 0..5 {
-            assert!(l.begin_unauth(ip));
+            slot = l.begin_unauth(ip);
+            assert!(slot.is_some());
         }
-        assert!(!l.begin_unauth(ip));
-        l.end_unauth(ip);
-        assert!(l.begin_unauth(ip));
+        assert!(l.begin_unauth(ip).is_none());
+        l.end_unauth(slot.unwrap());
+        assert!(l.begin_unauth(ip).is_some());
     }
 }

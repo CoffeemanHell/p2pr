@@ -162,7 +162,7 @@ impl App {
             capacity: Capacity::default(),
             screen: Screen::home(),
             source: None,
-            hint: crate::config::rmem_hint(),
+            hint: crate::net::rmem_hint(),
         })
     }
 

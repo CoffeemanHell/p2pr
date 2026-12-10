@@ -378,6 +378,46 @@ mod transfer {
     }
 
     #[tokio::test]
+    async fn one_failing_receiver_does_not_stop_the_others() {
+        let src = tempdir();
+        std::fs::write(src.join("a.txt"), b"herkese").unwrap();
+        let n = net().await;
+        let (stx, srx) = mpsc::channel();
+        let cap = Capacity {
+            receivers: 2,
+            per_ip: 2,
+        };
+        let sender = tokio::spawn(send(
+            n.send_invite.clone(),
+            vec![src.join("a.txt")],
+            cap,
+            stx,
+        ));
+        let Event::Code(code) = wait_for(&srx, |e| matches!(e, Event::Code(_))).await else {
+            unreachable!()
+        };
+        let mut bad = Ticket::decode(&code).unwrap();
+        bad.sender[0] ^= 1;
+        let (bad_dest, good_dest) = (tempdir(), tempdir());
+        let (btx, brx) = mpsc::channel();
+        receive(bad, bad_dest.to_path_buf(), btx).await;
+        assert!(matches!(final_event(&brx).await, Event::Failed(_)));
+        let (gtx, grx) = mpsc::channel();
+        tokio::spawn(receive(
+            Ticket::decode(&code).unwrap(),
+            good_dest.to_path_buf(),
+            gtx,
+        ));
+        assert_eq!(
+            final_event(&grx).await,
+            Event::Done(vec![good_dest.join("a.txt")])
+        );
+        wait_for(&srx, |e| matches!(e, Event::PeerFailed(0, _))).await;
+        assert!(matches!(final_event(&srx).await, Event::Done(_)));
+        sender.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn name_conflict_gets_suffix() {
         let src = tempdir();
         let dest = tempdir();

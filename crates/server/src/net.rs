@@ -138,15 +138,16 @@ fn admit(state: &Arc<State>, inc: Incoming) {
         inc.refuse();
         return;
     };
-    if !state.limits.lock().unwrap().begin_unauth(ip) {
+    let Some(slot) = state.limits.lock().unwrap().begin_unauth(ip) else {
         inc.refuse();
         return;
-    }
+    };
     let state = state.clone();
     tokio::spawn(async move {
         let mut guard = Unauth {
             state: state.clone(),
             ip,
+            slot,
             active: true,
         };
         if let Err(e) = handle(&state, inc, &mut guard, permit).await {
@@ -189,13 +190,14 @@ impl Drop for RoomGuard<'_> {
 struct Unauth {
     state: Arc<State>,
     ip: IpAddr,
+    slot: IpAddr,
     active: bool,
 }
 
 impl Unauth {
     fn end(&mut self) {
         if std::mem::take(&mut self.active) {
-            self.state.limits.lock().unwrap().end_unauth(self.ip);
+            self.state.limits.lock().unwrap().end_unauth(self.slot);
         }
     }
 }
