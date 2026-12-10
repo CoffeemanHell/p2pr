@@ -482,8 +482,10 @@ mod tests {
     use super::*;
     use crate::tokens::{add_token, revoke_token, tempdir};
 
-    #[tokio::test]
-    async fn waiting_reload_reads_the_latest_tokens() {
+    #[test]
+    fn waiting_reload_reads_the_latest_tokens() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _guard = rt.enter();
         let dir = tempdir();
         let tokens = dir.join("tokens");
         let token = add_token(&tokens, "ali").unwrap();
