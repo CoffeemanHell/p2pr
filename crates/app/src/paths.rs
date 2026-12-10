@@ -214,6 +214,19 @@ fn links_unavailable(e: &std::io::Error) -> bool {
     matches!(e.kind(), CrossesDevices | Unsupported) || e.raw_os_error() == Some(1)
 }
 
+/// Whether `publish` can link files out of `dir` instead of copying them.
+pub fn links_work(dir: &Path) -> bool {
+    // Names that `clear_staging` removes if the process dies here.
+    let (a, b) = (dir.join("probe.part"), dir.join("probe.done"));
+    let r = create_fresh(&a).and_then(|f| {
+        drop(f);
+        std::fs::hard_link(&a, &b)
+    });
+    let _ = std::fs::remove_file(&a);
+    let _ = std::fs::remove_file(&b);
+    !r.is_err_and(|e| links_unavailable(&e))
+}
+
 /// Copies `src` into `dst`, which must not exist yet; the file written is the one created here.
 fn copy_new(src: &Path, dst: &Path) -> std::io::Result<()> {
     fill_new(&mut std::fs::File::open(src)?, src, dst)
@@ -495,6 +508,14 @@ mod tests {
         std::fs::create_dir_all(d.join("klasör")).unwrap();
         assert_eq!(unique_path(&d.join("klasör")), d.join("klasör (1)"));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn link_probe_leaves_nothing_behind() {
+        let d = std::env::temp_dir().join(format!("p2ps-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(links_work(&d));
+        std::fs::remove_dir(&d).unwrap();
     }
 
     #[test]

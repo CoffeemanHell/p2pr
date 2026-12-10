@@ -258,7 +258,9 @@ async fn receive_inner(
 ) -> Result<(), AppError> {
     let secret = RoomSecret(ticket.secret);
     let key = secret.key();
-    std::fs::create_dir_all(&dest).map_err(anyhow::Error::from)?;
+    tokio::fs::create_dir_all(&dest)
+        .await
+        .map_err(anyhow::Error::from)?;
     let ep = bind_endpoint()?;
     let me = Identity::generate()?;
     let rv = rendezvous_connect(&ep, &ticket.server, ticket.pin, None).await?;

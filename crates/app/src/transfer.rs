@@ -14,7 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use crate::{
     manifest::{Entry, hash_file},
     paths::{
-        create_dirs_within, create_fresh, mark_of_the_web, publish, sanitize_published,
+        create_dirs_within, create_fresh, links_work, mark_of_the_web, publish, sanitize_published,
         streams_unsupported, validate_manifest,
     },
 };
@@ -194,6 +194,17 @@ fn resume_state(dest: &Path, part: &Path, done: &Path, entry: &Entry, locked: bo
     }
 }
 
+/// Peak extra disk space for receiving `pending` files, given as (size, bytes already staged), in
+/// order. With `copies`, each file exists twice while it is published.
+fn space_needed(pending: &[(u64, u64)], copies: bool) -> u64 {
+    let (mut used, mut peak) = (0u64, 0u64);
+    for (size, staged) in pending {
+        used = used.saturating_add(size - staged);
+        peak = peak.max(used.saturating_add(if copies { *size } else { 0 }));
+    }
+    peak
+}
+
 fn staging_dir(dest: &Path) -> anyhow::Result<PathBuf> {
     crate::paths::create_dirs_within(dest, Path::new(STAGING_DIR))
         .with_context(|| dest.join(STAGING_DIR).display().to_string())?;
@@ -254,7 +265,7 @@ async fn recv_inner(
     // A partial file is locked before its offset is read, so clear_staging cannot remove it meanwhile.
     let mut held: Vec<Option<EntryLock>> = Vec::with_capacity(entries.len());
     for (i, part) in parts.iter().enumerate() {
-        held.push(if std::fs::symlink_metadata(part).is_ok() {
+        held.push(if tokio::fs::symlink_metadata(part).await.is_ok() {
             Some(
                 lock_staged(dest, &keys[i])
                     .await
@@ -290,8 +301,22 @@ async fn recv_inner(
         })
         .collect();
     let mut done: u64 = offsets.iter().sum();
-    let free = fs4::available_space(dest).with_context(|| dest.display().to_string())?;
-    if total - done > free {
+    let pending: Vec<(u64, u64)> = resume
+        .iter()
+        .zip(&entries)
+        .filter_map(|(r, e)| match r {
+            Resume::Offset(o) => Some((e.size, *o)),
+            Resume::Done(_) => None,
+        })
+        .collect();
+    let dir = staging.clone();
+    let fits = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        let free = fs4::available_space(&dir).with_context(|| dir.display().to_string())?;
+        Ok(space_needed(&pending, true) <= free
+            || space_needed(&pending, false) <= free && links_work(&dir))
+    })
+    .await??;
+    if !fits {
         return Err(fail(conn, NO_SPACE));
     }
     write_big(&mut ctl_tx, &Ctrl::Offsets(offsets.clone())).await?;
@@ -385,9 +410,9 @@ async fn recv_inner(
     }
     let _ = ctl_tx.finish();
     for d in &dones {
-        let _ = std::fs::remove_file(d);
+        let _ = tokio::fs::remove_file(d).await;
     }
-    let _ = std::fs::remove_dir(&staging);
+    let _ = tokio::fs::remove_dir(&staging).await;
     Ok(finals.into_iter().flatten().collect())
 }
 
@@ -553,6 +578,16 @@ mod tests {
         drop(held);
         std::fs::remove_dir_all(&dest).unwrap();
         assert!(failed.is_empty(), "{}: {:?}", failed.len(), failed.first());
+    }
+
+    #[test]
+    fn copies_need_room_for_the_file_being_published() {
+        assert_eq!(space_needed(&[], true), 0);
+        assert_eq!(space_needed(&[(10, 0), (3, 1)], false), 12);
+        assert_eq!(space_needed(&[(10, 0), (3, 1)], true), 20);
+        assert_eq!(space_needed(&[(3, 0), (10, 0)], true), 23);
+        assert_eq!(space_needed(&[(10, 10)], false), 0);
+        assert_eq!(space_needed(&[(10, 10)], true), 10);
     }
 
     #[test]
