@@ -48,7 +48,7 @@ async fn setup() -> Env {
 }
 
 async fn connect(env: &Env) -> anyhow::Result<quinn::Connection> {
-    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap())?;
+    let ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap())?;
     ep.set_default_client_config(client_config(env.pin, ALPN_SERVER, None)?);
     Ok(ep.connect(env.addr, "p2ps")?.await?)
 }

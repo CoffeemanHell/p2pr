@@ -710,7 +710,7 @@ mod transfer {
         let addr = server.local_addr().unwrap();
         let mut cc = client_config(s.fp, ALPN_PEER, Some(&c)).unwrap();
         cc.transport_config(Arc::new(peer_transport()));
-        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
         client.set_default_client_config(cc);
         let (a, b) = tokio::join!(
             async { server.accept().await.unwrap().await.unwrap() },
@@ -1075,8 +1075,8 @@ async fn transfer_survives_a_slow_start_that_overfills_the_link() {
         let c = r_ep.accept().await.unwrap().await.unwrap();
         let mut s = c.accept_uni().await.unwrap();
         let (mut n, start) = (0, Instant::now());
-        while let Some(chunk) = s.read_chunk(1 << 20, true).await? {
-            n += chunk.bytes.len();
+        while let Some(chunk) = s.read_chunk(1 << 20).await? {
+            n += chunk.len();
         }
         c.close(0u32.into(), b"");
         println!("{:.1} MB/s", n as f64 / 1e6 / start.elapsed().as_secs_f64());

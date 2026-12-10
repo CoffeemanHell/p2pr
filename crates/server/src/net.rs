@@ -344,7 +344,11 @@ async fn session(
         }
         guard.end();
     }
-    let addr = canonical(conn.remote_address());
+    let addr = canonical(
+        conn.path(quinn::PathId::ZERO)
+            .ok_or_else(|| anyhow::anyhow!("path closed"))?
+            .remote_address()?,
+    );
     io.write(&ServerMsg::Welcome {
         source_url: state.source_url.clone(),
         observed: Observed {

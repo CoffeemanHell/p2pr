@@ -13,7 +13,7 @@ repository = "https://github.com/CoffeemanHell/p2pr"
 p2ps-proto = { path = "crates/proto" }
 p2ps-server = { path = "crates/server" }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "fs", "time", "signal", "sync", "io-util"] }
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+quinn = { package = "noq", version = "1.7.0", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 ring = "0.17"

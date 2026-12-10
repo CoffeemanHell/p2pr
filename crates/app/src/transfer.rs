@@ -319,7 +319,7 @@ async fn recv_inner(
         }
         let entry = &entries[index];
         if let Resume::Done(fin) = &resume[index] {
-            if s.read_chunk(1, true).await?.is_some() {
+            if s.read_chunk(1).await?.is_some() {
                 return Err(fail(conn, BAD_DATA));
             }
             finals.push(fin.clone());
@@ -430,13 +430,13 @@ async fn receive_part(
         f
     };
     let mut left = size - offset;
-    while let Some(chunk) = s.read_chunk(CHUNK, true).await? {
-        if chunk.bytes.len() as u64 > left {
+    while let Some(chunk) = s.read_chunk(CHUNK).await? {
+        if chunk.len() as u64 > left {
             return Err(fail(conn, BAD_DATA));
         }
-        f.write_all(&chunk.bytes).await?;
-        left -= chunk.bytes.len() as u64;
-        received(chunk.bytes.len() as u64);
+        f.write_all(&chunk).await?;
+        left -= chunk.len() as u64;
+        received(chunk.len() as u64);
     }
     f.flush().await?;
     drop(f);
