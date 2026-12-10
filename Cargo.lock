@@ -2160,7 +2160,7 @@ dependencies = [
 
 [[package]]
 name = "p2ps"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -2181,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "p2ps-proto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -2197,7 +2197,7 @@ dependencies = [
 
 [[package]]
 name = "p2ps-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "blake3",
