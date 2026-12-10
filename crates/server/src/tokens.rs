@@ -3,25 +3,9 @@ use std::{collections::HashMap, fs, io::Write, path::Path};
 use anyhow::{Context, bail};
 use ring::rand::{SecureRandom, SystemRandom};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TokenRole {
-    Send,
-    Recv,
-    Both,
-}
-
-impl TokenRole {
-    pub fn can_send(self) -> bool {
-        matches!(self, Self::Send | Self::Both)
-    }
-    pub fn can_recv(self) -> bool {
-        matches!(self, Self::Recv | Self::Both)
-    }
-}
-
 #[derive(Default)]
 pub struct TokenStore {
-    by_hash: HashMap<[u8; 32], (String, TokenRole)>,
+    by_hash: HashMap<[u8; 32], String>,
 }
 
 impl TokenStore {
@@ -37,61 +21,40 @@ impl TokenStore {
             .enumerate()
             .filter(|(_, l)| !l.trim().is_empty())
         {
-            let (name, role, hash) =
+            let (name, hash) =
                 parse_line(line).with_context(|| format!("{}:{}", path.display(), n + 1))?;
-            by_hash.insert(hash, (name.to_string(), role));
+            by_hash.insert(hash, name.to_string());
         }
         Ok(Self { by_hash })
     }
 
-    pub fn lookup(&self, token: &[u8; 32]) -> Option<(&str, TokenRole)> {
+    pub fn lookup(&self, token: &[u8; 32]) -> Option<&str> {
         self.by_hash
             .get(blake3::hash(token).as_bytes())
-            .map(|(n, r)| (n.as_str(), *r))
+            .map(String::as_str)
     }
 
     pub fn contains(&self, digest: &[u8; 32]) -> bool {
         self.by_hash.contains_key(digest)
     }
 
-    pub fn names(&self) -> Vec<(String, TokenRole)> {
+    pub fn names(&self) -> Vec<String> {
         let mut v: Vec<_> = self.by_hash.values().cloned().collect();
-        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v.sort();
         v
     }
 }
 
-impl TokenRole {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Send => "send",
-            Self::Recv => "recv",
-            Self::Both => "both",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "send" => Some(Self::Send),
-            "recv" => Some(Self::Recv),
-            "both" => Some(Self::Both),
-            _ => None,
-        }
-    }
-}
-
-fn parse_line(line: &str) -> anyhow::Result<(&str, TokenRole, [u8; 32])> {
+fn parse_line(line: &str) -> anyhow::Result<(&str, [u8; 32])> {
     let mut it = line.split_whitespace();
-    let (Some(name), Some(role), Some(hash), None) = (it.next(), it.next(), it.next(), it.next())
-    else {
-        bail!("expected: name role hash");
+    let (Some(name), Some(hash), None) = (it.next(), it.next(), it.next()) else {
+        bail!("expected: name hash");
     };
     if !valid_name(name) {
         bail!("invalid name");
     }
-    let role = TokenRole::parse(role).context("invalid role")?;
     let hash = from_hex(hash).context("invalid hash")?;
-    Ok((name, role, hash))
+    Ok((name, hash))
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -153,7 +116,7 @@ fn read_or_empty(path: &Path) -> anyhow::Result<String> {
     }
 }
 
-pub fn add_token(path: &Path, name: &str, role: TokenRole) -> anyhow::Result<[u8; 32]> {
+pub fn add_token(path: &Path, name: &str) -> anyhow::Result<[u8; 32]> {
     if !valid_name(name) {
         bail!("invalid name: expected [a-z0-9_-]{{1,32}}");
     }
@@ -173,11 +136,7 @@ pub fn add_token(path: &Path, name: &str, role: TokenRole) -> anyhow::Result<[u8
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    text += &format!(
-        "{name} {} {}\n",
-        role.as_str(),
-        to_hex(blake3::hash(&token).as_bytes())
-    );
+    text += &format!("{name} {}\n", to_hex(blake3::hash(&token).as_bytes()));
     write_private(path, text.as_bytes())?;
     Ok(token)
 }
@@ -219,9 +178,7 @@ mod tests {
         let handles: Vec<_> = (0..8)
             .map(|i| {
                 let p = p.clone();
-                std::thread::spawn(move || {
-                    add_token(&p, &format!("t{i}"), TokenRole::Both).unwrap()
-                })
+                std::thread::spawn(move || add_token(&p, &format!("t{i}")).unwrap())
             })
             .collect();
         let tokens: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
@@ -233,13 +190,13 @@ mod tests {
     fn add_lookup_revoke() {
         let d = tempdir();
         let p = d.join("tokens");
-        let t = add_token(&p, "ali", TokenRole::Send).unwrap();
+        let t = add_token(&p, "ali").unwrap();
         let s = TokenStore::load(&p).unwrap();
-        assert_eq!(s.lookup(&t), Some(("ali", TokenRole::Send)));
+        assert_eq!(s.lookup(&t), Some("ali"));
         assert_eq!(s.lookup(&[0; 32]), None);
-        assert_eq!(s.names(), vec![("ali".to_string(), TokenRole::Send)]);
+        assert_eq!(s.names(), vec!["ali".to_string()]);
         assert!(!std::fs::read_to_string(&p).unwrap().contains(&to_hex(&t)));
-        assert!(add_token(&p, "ali", TokenRole::Recv).is_err());
+        assert!(add_token(&p, "ali").is_err());
         assert!(revoke_token(&p, "ali").unwrap());
         assert!(!revoke_token(&p, "ali").unwrap());
         assert_eq!(TokenStore::load(&p).unwrap().lookup(&t), None);
@@ -250,7 +207,7 @@ mod tests {
     fn tokens_file_is_0600() {
         use std::os::unix::fs::PermissionsExt;
         let p = tempdir().join("tokens");
-        add_token(&p, "ali", TokenRole::Both).unwrap();
+        add_token(&p, "ali").unwrap();
         assert_eq!(
             std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
             0o600
@@ -260,9 +217,9 @@ mod tests {
     #[test]
     fn malformed_line_is_error_not_panic() {
         let p = tempdir().join("tokens");
-        std::fs::write(&p, "ali send zz\n").unwrap();
+        std::fs::write(&p, "ali zz\n").unwrap();
         assert!(TokenStore::load(&p).is_err());
-        std::fs::write(&p, format!("Ali send {}\n", "00".repeat(32))).unwrap();
+        std::fs::write(&p, format!("Ali {}\n", "00".repeat(32))).unwrap();
         assert!(TokenStore::load(&p).is_err());
     }
 
@@ -279,9 +236,9 @@ mod tests {
         }
         assert!(valid_name("ali_2-x"));
         let p = tempdir().join("tokens");
-        add_token(&p, "ok", TokenRole::Send).unwrap();
+        add_token(&p, "ok").unwrap();
         let before = std::fs::read(&p).unwrap();
-        assert!(add_token(&p, "a b", TokenRole::Send).is_err());
+        assert!(add_token(&p, "a b").is_err());
         assert_eq!(std::fs::read(&p).unwrap(), before);
     }
 

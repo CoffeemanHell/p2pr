@@ -8,17 +8,17 @@ use std::{
 use anyhow::{Context, bail};
 use futures_util::{Stream, StreamExt};
 use p2ps_proto::{
-    ALPN_SERVER, ClientMsg, ErrorCode, MAX_MSG, PROTO_VERSION, PeerOffer, ServerMsg, canonical,
-    filter_local, read_msg, server_config, write_msg,
+    ALPN_SERVER, ClientMsg, ErrorCode, MAX_MSG, MAX_RECEIVERS, PROTO_VERSION, PeerOffer, ServerMsg,
+    canonical, filter_local, read_msg, server_config, write_msg,
 };
 use quinn::{Connection, Incoming, RecvStream, SendStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::info;
 
 use crate::{
     cert::load_or_create_identity,
-    limits::Limits,
-    rooms::{Pairing, Rooms},
+    limits::{Limits, limit_key},
+    rooms::{Capacity, Rooms},
     tokens::TokenStore,
 };
 
@@ -174,16 +174,6 @@ fn reload_tokens(state: &State) {
     }
 }
 
-fn authorize(tokens: &TokenStore, token: &[u8; 32], send: bool) -> Option<String> {
-    let (name, role) = tokens.lookup(token)?;
-    let ok = if send {
-        role.can_send()
-    } else {
-        role.can_recv()
-    };
-    ok.then(|| name.to_string())
-}
-
 struct RoomGuard<'a> {
     state: &'a State,
     room: [u8; 32],
@@ -289,22 +279,19 @@ async fn session(
         info!("event=reject ip={ip} token=- reason=version");
         return io.write(&ServerMsg::Error(ErrorCode::BadVersion)).await;
     }
-    let found = state
-        .tokens
-        .lock()
-        .unwrap()
-        .lookup(&token)
-        .map(|(n, _)| n.to_string());
-    let Some(name) = found else {
-        state
-            .limits
-            .lock()
-            .unwrap()
-            .note_failed_hello(ip, Instant::now());
-        info!("event=reject ip={ip} token=- reason=token");
-        return io.write(&ServerMsg::Error(ErrorCode::Denied)).await;
-    };
-    guard.end();
+    if let Some(token) = &token {
+        let known = state.tokens.lock().unwrap().lookup(token).is_some();
+        if !known {
+            state
+                .limits
+                .lock()
+                .unwrap()
+                .note_failed_hello(ip, Instant::now());
+            info!("event=reject ip={ip} token=- reason=token");
+            return io.write(&ServerMsg::Error(ErrorCode::Denied)).await;
+        }
+        guard.end();
+    }
     io.write(&ServerMsg::Welcome {
         source_url: state.source_url.clone(),
     })
@@ -313,21 +300,25 @@ async fn session(
         .await
         .context("request timeout")??;
     let observed = canonical(conn.remote_address());
-    match req {
-        ClientMsg::Create { room, offer } => {
-            create(state, conn, io, ip, &token, room, observed, offer).await
+    match (req, token) {
+        (
+            ClientMsg::Create {
+                room,
+                offer,
+                receivers,
+                per_ip,
+            },
+            Some(token),
+        ) if (1..=MAX_RECEIVERS).contains(&receivers) && (1..=receivers).contains(&per_ip) => {
+            let capacity = Capacity { receivers, per_ip };
+            create(state, conn, io, ip, &token, room, observed, offer, capacity).await
         }
-        ClientMsg::Join { room, offer } => join(state, io, ip, &token, room, observed, offer).await,
-        ClientMsg::Hello { .. } => {
-            info!("event=reject ip={ip} token={name} reason=request");
+        (ClientMsg::Join { room, offer }, _) => join(state, io, ip, room, observed, offer).await,
+        _ => {
+            info!("event=reject ip={ip} token=- reason=request");
             io.write(&ServerMsg::Error(ErrorCode::Denied)).await
         }
     }
-}
-
-fn deny_role(ip: IpAddr) -> ErrorCode {
-    info!("event=reject ip={ip} token=- reason=role");
-    ErrorCode::Denied
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -340,14 +331,18 @@ async fn create(
     room: [u8; 32],
     observed: SocketAddr,
     mut offer: PeerOffer,
+    capacity: Capacity,
 ) -> anyhow::Result<()> {
     let now = Instant::now();
     offer.local_addrs = filter_local(offer.local_addrs);
-    let (tx, rx) = oneshot::channel();
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let created = {
         let tokens = state.tokens.lock().unwrap();
-        match authorize(&tokens, token, true) {
-            None => Err(deny_role(ip)),
+        match tokens.lookup(token).map(str::to_string) {
+            None => {
+                info!("event=reject ip={ip} token=- reason=token");
+                Err(ErrorCode::Denied)
+            }
             Some(name) if !state.limits.lock().unwrap().allow_create(&name, now) => {
                 info!("event=reject ip={ip} token={name} reason=rate");
                 Err(ErrorCode::RateLimited)
@@ -358,7 +353,7 @@ async fn create(
                     .rooms
                     .lock()
                     .unwrap()
-                    .create(room, &name, owner, observed, offer, tx, now);
+                    .create(room, &name, owner, observed, offer, capacity, tx, now);
                 match r {
                     Ok(id) => Ok((name, id)),
                     Err(code) => {
@@ -374,33 +369,34 @@ async fn create(
         Err(code) => return io.write(&ServerMsg::Error(code)).await,
     };
     let _guard = RoomGuard { state, room, id };
-    info!("event=create ip={ip} token={name}");
+    info!(
+        "event=create ip={ip} token={name} receivers={} per_ip={}",
+        capacity.receivers, capacity.per_ip
+    );
     io.write(&ServerMsg::Waiting).await?;
-    let peer = tokio::select! {
-        p = rx => p.ok(),
-        _ = conn.closed() => None,
-    };
-    let Some((observed, offer, peer_name)) = peer else {
-        bail!("room closed");
-    };
-    io.write(&ServerMsg::Peer {
-        observed,
-        offer,
-        peer_name,
-    })
-    .await
-}
-
-enum Joined {
-    Paired(String, Pairing),
-    Failed(Option<String>, ErrorCode),
+    loop {
+        let peer = tokio::select! {
+            p = rx.recv() => p,
+            _ = conn.closed() => bail!("sender left"),
+        };
+        match peer {
+            Some((observed, offer)) => {
+                io.write(&ServerMsg::Peer {
+                    observed,
+                    offer,
+                    peer_name: String::new(),
+                })
+                .await?
+            }
+            None => return io.write(&ServerMsg::Closed).await,
+        }
+    }
 }
 
 async fn join(
     state: &State,
     io: &mut Io,
     ip: IpAddr,
-    token: &[u8; 32],
     room: [u8; 32],
     observed: SocketAddr,
     mut offer: PeerOffer,
@@ -408,48 +404,30 @@ async fn join(
     offer.local_addrs = filter_local(offer.local_addrs);
     let now = Instant::now();
     let outcome = {
-        let tokens = state.tokens.lock().unwrap();
-        match authorize(&tokens, token, false) {
-            None => Joined::Failed(None, deny_role(ip)),
-            Some(name) => {
-                let mut limits = state.limits.lock().unwrap();
-                if limits.join_blocked(&name, now) {
-                    Joined::Failed(Some(name), ErrorCode::RateLimited)
-                } else {
-                    let found = state.rooms.lock().unwrap().join(&room, now);
-                    let delivered = found.and_then(|(pairing, notify)| {
-                        notify
-                            .send((observed, offer, name.clone()))
-                            .ok()
-                            .map(|_| pairing)
-                    });
-                    match delivered {
-                        Some(p) => Joined::Paired(name, p),
-                        None => {
-                            let code = if limits.note_failed_join(&name, now) {
-                                ErrorCode::NoRoom
-                            } else {
-                                ErrorCode::RateLimited
-                            };
-                            Joined::Failed(Some(name), code)
-                        }
-                    }
+        let mut limits = state.limits.lock().unwrap();
+        if limits.join_blocked(ip, now) {
+            Err(ErrorCode::RateLimited)
+        } else {
+            let r = state
+                .rooms
+                .lock()
+                .unwrap()
+                .join(&room, limit_key(ip), observed, offer, now);
+            match r {
+                Err(ErrorCode::NoRoom) if !limits.note_failed_join(ip, now) => {
+                    Err(ErrorCode::RateLimited)
                 }
+                r => r,
             }
         }
     };
     match outcome {
-        Joined::Failed(name, code) => {
-            if let Some(name) = name {
-                info!("event=reject ip={ip} token={name} reason={code:?}");
-            }
+        Err(code) => {
+            info!("event=reject ip={ip} token=- reason={code:?}");
             io.write(&ServerMsg::Error(code)).await
         }
-        Joined::Paired(name, pairing) => {
-            info!(
-                "event=pair ip={ip} token={name} peer={}",
-                pairing.sender_token
-            );
+        Ok(pairing) => {
+            info!("event=pair ip={ip} token={}", pairing.sender_token);
             io.write(&ServerMsg::Peer {
                 observed: pairing.sender_observed,
                 offer: pairing.sender_offer,

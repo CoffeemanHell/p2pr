@@ -1,22 +1,30 @@
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
 
 use p2ps_proto::{ErrorCode, PeerOffer};
-use tokio::sync::oneshot;
+use tokio::sync::mpsc;
 
 pub const ROOM_TTL: Duration = Duration::from_secs(600);
 pub const ROOMS_PER_TOKEN: usize = 3;
 pub const MAX_ROOMS: usize = 1000;
 
-pub type Notify = oneshot::Sender<(SocketAddr, PeerOffer, String)>;
+pub type Notify = mpsc::UnboundedSender<(SocketAddr, PeerOffer)>;
 
+#[derive(Clone)]
 pub struct Pairing {
     pub sender_token: String,
     pub sender_observed: SocketAddr,
     pub sender_offer: PeerOffer,
+}
+
+/// How many receivers a room admits in total and from one address group.
+#[derive(Clone, Copy)]
+pub struct Capacity {
+    pub receivers: u8,
+    pub per_ip: u8,
 }
 
 struct Room {
@@ -25,11 +33,17 @@ struct Room {
     id: u64,
     notify: Notify,
     created: Instant,
+    capacity: Capacity,
+    joined: HashMap<IpAddr, u8>,
 }
 
 impl Room {
     fn alive(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.created) < ROOM_TTL
+        now.saturating_duration_since(self.created) < ROOM_TTL && !self.notify.is_closed()
+    }
+
+    fn admitted(&self) -> u8 {
+        self.joined.values().sum()
     }
 }
 
@@ -49,6 +63,7 @@ impl Rooms {
         owner: [u8; 32],
         observed: SocketAddr,
         offer: PeerOffer,
+        capacity: Capacity,
         notify: Notify,
         now: Instant,
     ) -> Result<u64, ErrorCode> {
@@ -79,14 +94,41 @@ impl Rooms {
                 id: self.next_id,
                 notify,
                 created: now,
+                capacity,
+                joined: HashMap::new(),
             },
         );
         Ok(self.next_id)
     }
 
-    pub fn join(&mut self, room: &[u8; 32], now: Instant) -> Option<(Pairing, Notify)> {
-        let r = self.rooms.remove(room)?;
-        r.alive(now).then_some((r.pairing, r.notify))
+    /// Hands the receiver's offer to the sender; `group` is the receiver's address group.
+    /// The room closes once its last receiver has joined.
+    pub fn join(
+        &mut self,
+        room: &[u8; 32],
+        group: IpAddr,
+        observed: SocketAddr,
+        offer: PeerOffer,
+        now: Instant,
+    ) -> Result<Pairing, ErrorCode> {
+        let r = self.rooms.get_mut(room).ok_or(ErrorCode::NoRoom)?;
+        if !r.alive(now) {
+            self.rooms.remove(room);
+            return Err(ErrorCode::NoRoom);
+        }
+        if r.joined.get(&group).copied().unwrap_or(0) >= r.capacity.per_ip {
+            return Err(ErrorCode::Full);
+        }
+        if r.notify.send((observed, offer)).is_err() {
+            self.rooms.remove(room);
+            return Err(ErrorCode::NoRoom);
+        }
+        *r.joined.entry(group).or_default() += 1;
+        let pairing = r.pairing.clone();
+        if r.admitted() >= r.capacity.receivers {
+            self.rooms.remove(room);
+        }
+        Ok(pairing)
     }
 
     pub fn expire(&mut self, now: Instant) -> usize {
@@ -131,25 +173,91 @@ mod tests {
         "203.0.113.1:5000".parse().unwrap()
     }
 
+    fn ip(n: u8) -> IpAddr {
+        IpAddr::from([198, 51, 100, n])
+    }
+
+    const ONE: Capacity = Capacity {
+        receivers: 1,
+        per_ip: 1,
+    };
+
+    fn open(
+        r: &mut Rooms,
+        room: [u8; 32],
+        cap: Capacity,
+        now: Instant,
+    ) -> (u64, mpsc::UnboundedReceiver<(SocketAddr, PeerOffer)>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let id = r
+            .create(room, "ali", [1; 32], addr(), offer(), cap, tx, now)
+            .unwrap();
+        (id, rx)
+    }
+
     fn create(r: &mut Rooms, id: u32, token: &str, now: Instant) -> Result<(), ErrorCode> {
         let mut room = [0u8; 32];
         room[..4].copy_from_slice(&id.to_be_bytes());
-        let (tx, _rx) = oneshot::channel();
-        r.create(room, token, [0; 32], addr(), offer(), tx, now)
+        let (tx, rx) = mpsc::unbounded_channel();
+        std::mem::forget(rx);
+        r.create(room, token, [0; 32], addr(), offer(), ONE, tx, now)
             .map(|_| ())
     }
 
+    fn join(
+        r: &mut Rooms,
+        room: [u8; 32],
+        from: IpAddr,
+        now: Instant,
+    ) -> Result<Pairing, ErrorCode> {
+        r.join(&room, from, addr(), offer(), now)
+    }
+
     #[test]
-    fn create_join_is_one_shot() {
+    fn single_receiver_room_closes_after_join() {
         let mut r = Rooms::default();
         let t = Instant::now();
-        let (tx, _rx) = oneshot::channel();
-        r.create([9; 32], "ali", [1; 32], addr(), offer(), tx, t)
-            .unwrap();
-        let (p, _n) = r.join(&[9; 32], t).unwrap();
+        let (_, mut rx) = open(&mut r, [9; 32], ONE, t);
+        let p = join(&mut r, [9; 32], ip(1), t).unwrap();
         assert_eq!(p.sender_token, "ali");
         assert_eq!(p.sender_offer, offer());
-        assert!(r.join(&[9; 32], t).is_none());
+        assert!(rx.try_recv().is_ok());
+        assert_eq!(
+            join(&mut r, [9; 32], ip(2), t).err(),
+            Some(ErrorCode::NoRoom)
+        );
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn capacity_counts_receivers_and_address_groups() {
+        let mut r = Rooms::default();
+        let t = Instant::now();
+        let cap = Capacity {
+            receivers: 3,
+            per_ip: 2,
+        };
+        let (_, mut rx) = open(&mut r, [9; 32], cap, t);
+        join(&mut r, [9; 32], ip(1), t).unwrap();
+        join(&mut r, [9; 32], ip(1), t).unwrap();
+        assert_eq!(join(&mut r, [9; 32], ip(1), t).err(), Some(ErrorCode::Full));
+        join(&mut r, [9; 32], ip(2), t).unwrap();
+        assert!(r.is_empty());
+        for _ in 0..3 {
+            assert!(rx.try_recv().is_ok());
+        }
+    }
+
+    #[test]
+    fn closed_sender_means_no_room() {
+        let mut r = Rooms::default();
+        let t = Instant::now();
+        let (_, rx) = open(&mut r, [9; 32], ONE, t);
+        drop(rx);
+        assert_eq!(
+            join(&mut r, [9; 32], ip(1), t).err(),
+            Some(ErrorCode::NoRoom)
+        );
         assert!(r.is_empty());
     }
 
@@ -186,39 +294,25 @@ mod tests {
     fn ttl_expiry() {
         let mut r = Rooms::default();
         let t = Instant::now();
-        let (tx, _rx) = oneshot::channel();
-        r.create([9; 32], "ali", [1; 32], addr(), offer(), tx, t)
-            .unwrap();
+        let (_, _rx) = open(&mut r, [9; 32], ONE, t);
         let later = t + Duration::from_secs(601);
+        assert_eq!(
+            join(&mut r, [9; 32], ip(1), later).err(),
+            Some(ErrorCode::NoRoom)
+        );
+        let (_, _rx2) = open(&mut r, [8; 32], ONE, t);
         assert_eq!(r.expire(later), 1);
-        assert!(r.join(&[9; 32], later).is_none());
         create(&mut r, 1, "ali", later).unwrap();
-    }
-
-    #[test]
-    fn join_after_ttl_without_expire_fails() {
-        let mut r = Rooms::default();
-        let t = Instant::now();
-        let (tx, _rx) = oneshot::channel();
-        r.create([9; 32], "ali", [1; 32], addr(), offer(), tx, t)
-            .unwrap();
-        assert!(r.join(&[9; 32], t + Duration::from_secs(601)).is_none());
     }
 
     #[test]
     fn cancel_only_own_instance() {
         let mut r = Rooms::default();
         let t = Instant::now();
-        let (tx, _rx) = oneshot::channel();
-        let old = r
-            .create([9; 32], "ali", [1; 32], addr(), offer(), tx, t)
-            .unwrap();
+        let (old, _rx) = open(&mut r, [9; 32], ONE, t);
         let later = t + Duration::from_secs(601);
         r.expire(later);
-        let (tx, _rx) = oneshot::channel();
-        let new = r
-            .create([9; 32], "ali", [1; 32], addr(), offer(), tx, later)
-            .unwrap();
+        let (new, _rx2) = open(&mut r, [9; 32], ONE, later);
         r.cancel(&[9; 32], old);
         assert_eq!(r.len(), 1);
         r.cancel(&[9; 32], new);
@@ -228,22 +322,15 @@ mod tests {
     #[test]
     fn revoke_drops_rooms_and_notifies() {
         let mut r = Rooms::default();
-        let (tx, mut rx) = oneshot::channel();
-        r.create([9; 32], "ali", [1; 32], addr(), offer(), tx, Instant::now())
+        let t = Instant::now();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        r.create([9; 32], "ali", [1; 32], addr(), offer(), ONE, tx, t)
             .unwrap();
-        let (tx2, _rx2) = oneshot::channel();
-        r.create(
-            [8; 32],
-            "ali",
-            [2; 32],
-            addr(),
-            offer(),
-            tx2,
-            Instant::now(),
-        )
-        .unwrap();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        r.create([8; 32], "ali", [2; 32], addr(), offer(), ONE, tx2, t)
+            .unwrap();
         assert_eq!(r.retain_owners(|o| *o != [1; 32]), 1);
-        assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
         assert_eq!(r.len(), 1);
     }
 }

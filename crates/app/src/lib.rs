@@ -16,27 +16,46 @@ use std::{
     time::{Duration, Instant},
 };
 
-use p2ps_proto::{ErrorCode, Identity, Invite, PeerOffer, Role, RoomSecret, peer_mac};
+use p2ps_proto::{Identity, Invite, PeerOffer, Role, RoomSecret, Ticket, peer_mac};
 
 pub use manifest::{Entry, build_manifest};
 pub use net::{
-    AppError, PeerInfo, Rendezvous, bind_endpoint, local_candidate, rendezvous_connect,
+    AppError, PeerInfo, Rendezvous, Room, bind_endpoint, local_candidate, rendezvous_connect,
     rendezvous_create, rendezvous_join,
 };
 pub use punch::establish;
 pub use transfer::{Ctrl, Progress, recv_files, send_files};
 
+/// `peer` numbers the other sides of a job in join order; a receive job has only peer 0.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Preparing { done: u64, total: u64 },
     Source(String),
     Code(String),
     Waiting,
-    Paired { peer: String },
-    Connecting,
-    Transfer(Progress),
+    Paired { peer: usize, name: String },
+    Connecting(usize),
+    Transfer(usize, Progress),
+    PeerDone(usize),
+    PeerFailed(usize, String),
     Done(Vec<PathBuf>),
     Failed(String),
+}
+
+/// How many receivers a room admits in total and from one address group.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Capacity {
+    pub receivers: u8,
+    pub per_ip: u8,
+}
+
+impl Default for Capacity {
+    fn default() -> Self {
+        Self {
+            receivers: 1,
+            per_ip: 1,
+        }
+    }
 }
 
 /// Sets the flag when dropped, so blocking work stops once its async owner is aborted.
@@ -68,14 +87,19 @@ impl Throttle {
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
-pub async fn send(invite: Invite, inputs: Vec<PathBuf>, ev: mpsc::Sender<Event>) {
-    if let Err(e) = send_inner(invite, inputs, &ev).await {
+pub async fn send(
+    invite: Invite,
+    inputs: Vec<PathBuf>,
+    capacity: Capacity,
+    ev: mpsc::Sender<Event>,
+) {
+    if let Err(e) = send_inner(invite, inputs, capacity, &ev).await {
         let _ = ev.send(Event::Failed(e.to_string()));
     }
 }
 
-pub async fn receive(invite: Invite, code: String, dest: PathBuf, ev: mpsc::Sender<Event>) {
-    if let Err(e) = receive_inner(invite, code, dest, &ev).await {
+pub async fn receive(ticket: Ticket, dest: PathBuf, ev: mpsc::Sender<Event>) {
+    if let Err(e) = receive_inner(ticket, dest, &ev).await {
         let _ = ev.send(Event::Failed(e.to_string()));
     }
 }
@@ -94,9 +118,15 @@ fn offer(
     })
 }
 
+struct Batch {
+    entries: Vec<Entry>,
+    sources: Vec<PathBuf>,
+}
+
 async fn send_inner(
     invite: Invite,
     inputs: Vec<PathBuf>,
+    capacity: Capacity,
     ev: &mpsc::Sender<Event>,
 ) -> Result<(), AppError> {
     let pev = ev.clone();
@@ -112,59 +142,114 @@ async fn send_inner(
     })
     .await
     .map_err(anyhow::Error::from)??;
+    let batch = Arc::new(Batch { entries, sources });
     let secret = RoomSecret::random();
     let key = secret.key();
     let ep = bind_endpoint()?;
-    let me = Identity::generate()?;
-    let rv = rendezvous_connect(&ep, &invite).await?;
+    let me = Arc::new(Identity::generate()?);
+    let rv = rendezvous_connect(&ep, &invite.server, invite.pin, Some(invite.token)).await?;
     let _ = ev.send(Event::Source(rv.source_url.clone()));
     let my_offer = offer(&ep, &me, &key, Role::Sender)?;
-    let peer = rendezvous_create(rv, secret.room_id(), my_offer, || {
-        let _ = ev.send(Event::Code(secret.to_code()));
-        let _ = ev.send(Event::Waiting);
-    })
+    let mut room = rendezvous_create(
+        rv,
+        secret.room_id(),
+        my_offer,
+        capacity.receivers,
+        capacity.per_ip,
+    )
     .await?;
-    let _ = ev.send(Event::Paired {
-        peer: peer.name.clone(),
-    });
-    let _ = ev.send(Event::Connecting);
-    let conn = establish(&ep, Role::Sender, &me, &key, &peer).await?;
+    let ticket = Ticket {
+        server: invite.server,
+        pin: invite.pin,
+        secret: secret.0,
+    };
+    let _ = ev.send(Event::Code(ticket.encode()));
+    let _ = ev.send(Event::Waiting);
+    let mut tasks = tokio::task::JoinSet::new();
+    // A lost server connection only ends the wait for more receivers; started transfers go on.
+    for idx in 0.. {
+        let Ok(Some(peer)) = room.next_peer().await else {
+            break;
+        };
+        let (ep, me, batch, ev) = (ep.clone(), me.clone(), batch.clone(), ev.clone());
+        tasks.spawn(async move {
+            let _ = ev.send(Event::Paired {
+                peer: idx,
+                name: peer.name.clone(),
+            });
+            let _ = ev.send(Event::Connecting(idx));
+            let r = serve_peer(&ep, &me, &key, &peer, &batch, idx, &ev).await;
+            let _ = ev.send(match &r {
+                Ok(()) => Event::PeerDone(idx),
+                Err(e) => Event::PeerFailed(idx, e.to_string()),
+            });
+            r
+        });
+    }
+    drop(room);
+    let mut ok = false;
+    let mut last = None;
+    while let Some(r) = tasks.join_next().await {
+        match r.map_err(anyhow::Error::from)? {
+            Ok(()) => ok = true,
+            Err(e) => last = Some(e),
+        }
+    }
+    match (ok, last) {
+        (true, _) => {
+            let _ = ev.send(Event::Done(batch.sources.clone()));
+            ep.wait_idle().await;
+            Ok(())
+        }
+        (false, Some(e)) => Err(e),
+        (false, None) => Err(AppError::Server(p2ps_proto::ErrorCode::NoRoom)),
+    }
+}
+
+async fn serve_peer(
+    ep: &quinn::Endpoint,
+    me: &Identity,
+    key: &[u8; 32],
+    peer: &PeerInfo,
+    batch: &Batch,
+    idx: usize,
+    ev: &mpsc::Sender<Event>,
+) -> Result<(), AppError> {
+    let conn = establish(ep, Role::Sender, me, key, peer).await?;
     let throttle = Throttle::new();
-    send_files(&conn, &entries, &sources, |p| {
+    send_files(&conn, &batch.entries, &batch.sources, |p| {
         if throttle.ready(p.done, p.total) {
-            let _ = ev.send(Event::Transfer(p));
+            let _ = ev.send(Event::Transfer(idx, p));
         }
     })
     .await?;
-    let _ = ev.send(Event::Done(sources));
-    ep.wait_idle().await;
     Ok(())
 }
 
 async fn receive_inner(
-    invite: Invite,
-    code: String,
+    ticket: Ticket,
     dest: PathBuf,
     ev: &mpsc::Sender<Event>,
 ) -> Result<(), AppError> {
-    let secret = RoomSecret::parse_code(&code).ok_or(AppError::Server(ErrorCode::NoRoom))?;
+    let secret = RoomSecret(ticket.secret);
     let key = secret.key();
     std::fs::create_dir_all(&dest).map_err(anyhow::Error::from)?;
     let ep = bind_endpoint()?;
     let me = Identity::generate()?;
-    let rv = rendezvous_connect(&ep, &invite).await?;
+    let rv = rendezvous_connect(&ep, &ticket.server, ticket.pin, None).await?;
     let _ = ev.send(Event::Source(rv.source_url.clone()));
     let my_offer = offer(&ep, &me, &key, Role::Receiver)?;
     let peer = rendezvous_join(rv, secret.room_id(), my_offer).await?;
     let _ = ev.send(Event::Paired {
-        peer: peer.name.clone(),
+        peer: 0,
+        name: peer.name.clone(),
     });
-    let _ = ev.send(Event::Connecting);
+    let _ = ev.send(Event::Connecting(0));
     let conn = establish(&ep, Role::Receiver, &me, &key, &peer).await?;
     let throttle = Throttle::new();
     let finals = recv_files(&conn, &dest, |p| {
         if throttle.ready(p.done, p.total) {
-            let _ = ev.send(Event::Transfer(p));
+            let _ = ev.send(Event::Transfer(0, p));
         }
     })
     .await?;

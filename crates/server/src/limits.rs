@@ -58,13 +58,13 @@ pub fn limit_key(ip: IpAddr) -> IpAddr {
 struct KeyState {
     handshakes: Window,
     failed_hello: Window,
+    failed_joins: Window,
     unauth: u32,
 }
 
 #[derive(Default)]
 struct TokenState {
     rooms: Window,
-    failed_joins: Window,
 }
 
 #[derive(Default)]
@@ -78,16 +78,15 @@ impl Limits {
         self.token(token).rooms.hit(now, HOUR, ROOMS_PER_HOUR)
     }
 
-    pub fn note_failed_join(&mut self, token: &str, now: Instant) -> bool {
-        self.token(token)
-            .failed_joins
-            .hit(now, HOUR, FAILED_JOINS_PER_HOUR)
+    /// Counts a join that named no live room; false once the address group is over its quota.
+    pub fn note_failed_join(&mut self, ip: IpAddr, now: Instant) -> bool {
+        self.key(ip)
+            .is_some_and(|k| k.failed_joins.hit(now, HOUR, FAILED_JOINS_PER_HOUR))
     }
 
-    pub fn join_blocked(&mut self, token: &str, now: Instant) -> bool {
-        self.token(token)
-            .failed_joins
-            .exceeded(now, HOUR, FAILED_JOINS_PER_HOUR)
+    pub fn join_blocked(&mut self, ip: IpAddr, now: Instant) -> bool {
+        self.key(ip)
+            .is_none_or(|k| k.failed_joins.exceeded(now, HOUR, FAILED_JOINS_PER_HOUR))
     }
 
     pub fn allow_handshake(&mut self, ip: IpAddr, now: Instant) -> bool {
@@ -121,9 +120,9 @@ impl Limits {
             k.unauth > 0
                 || !k.handshakes.expired(now, MINUTE)
                 || !k.failed_hello.expired(now, MINUTE)
+                || !k.failed_joins.expired(now, HOUR)
         });
-        self.tokens
-            .retain(|_, t| !t.rooms.expired(now, HOUR) || !t.failed_joins.expired(now, HOUR));
+        self.tokens.retain(|_, t| !t.rooms.expired(now, HOUR));
     }
 
     fn key(&mut self, ip: IpAddr) -> Option<&mut KeyState> {
@@ -156,13 +155,18 @@ mod tests {
     }
 
     #[test]
-    fn failed_join_limit() {
+    fn failed_join_limit_per_address_group() {
         let mut l = Limits::default();
         let t = Instant::now();
+        let ip: IpAddr = "203.0.113.1".parse().unwrap();
         for _ in 0..20 {
-            assert!(l.note_failed_join("ali", t));
+            assert!(!l.join_blocked(ip, t));
+            assert!(l.note_failed_join(ip, t));
         }
-        assert!(!l.note_failed_join("ali", t));
+        assert!(l.join_blocked(ip, t));
+        assert!(!l.note_failed_join(ip, t));
+        assert!(!l.join_blocked("203.0.113.2".parse().unwrap(), t));
+        assert!(!l.join_blocked(ip, t + Duration::from_secs(3601)));
     }
 
     #[test]

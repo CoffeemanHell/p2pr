@@ -5,12 +5,12 @@ use p2ps_proto::Invite;
 use p2ps_server::{
     ServerConfig,
     cert::load_or_create_identity,
-    tokens::{TokenRole, TokenStore, add_token, revoke_token},
+    tokens::{TokenStore, add_token, revoke_token},
 };
 
 const USAGE: &str = "usage:
   p2ps-server run [--listen [::]:7700] [--state DIR] [--tokens FILE] [--source-url URL]
-  p2ps-server token add <name> --role send|recv|both --public HOST:PORT [--state DIR] [--tokens FILE]
+  p2ps-server token add <name> --public HOST:PORT [--state DIR] [--tokens FILE]
   p2ps-server token revoke <name> [--tokens FILE]
   p2ps-server token list [--tokens FILE]";
 
@@ -63,16 +63,12 @@ fn main() -> anyhow::Result<()> {
     let tokens = args.path("tokens", "/etc/p2ps/tokens");
     match pos.as_slice() {
         ["token", "add", name] => {
-            let role = args
-                .flag("role")
-                .and_then(TokenRole::parse)
-                .context("--role send|recv|both")?;
             let public = args
                 .flag("public")
                 .filter(|p| valid_public(p))
                 .context("--public HOST:PORT")?;
             let id = load_or_create_identity(&args.path("state", "/var/lib/p2ps"))?;
-            let token = add_token(&tokens, name, role)?;
+            let token = add_token(&tokens, name)?;
             let invite = Invite {
                 server: public.to_string(),
                 pin: id.fp,
@@ -109,8 +105,8 @@ fn main() -> anyhow::Result<()> {
             rt.block_on(async { p2ps_server::run(cfg, Box::pin(sighup()?)).await })?;
         }
         ["token", "list"] => {
-            for (name, role) in TokenStore::load(&tokens)?.names() {
-                println!("{name} {}", role.as_str());
+            for name in TokenStore::load(&tokens)?.names() {
+                println!("{name}");
             }
         }
         _ => bail!("{USAGE}"),

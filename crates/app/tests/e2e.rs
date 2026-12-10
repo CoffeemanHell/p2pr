@@ -10,12 +10,11 @@ use p2ps::{
 use p2ps_proto::{Identity, Invite, PeerOffer, Role, RoomSecret, peer_mac};
 use p2ps_server::{
     ServerConfig, spawn_for_test,
-    tokens::{TokenRole, add_token, to_hex},
+    tokens::{add_token, to_hex},
 };
 
 pub struct Net {
     pub send_invite: Invite,
-    pub recv_invite: Invite,
     _reload: p2ps_server::ReloadHandle,
     _dir: TempDir,
 }
@@ -45,8 +44,7 @@ pub async fn net() -> Net {
     let dir = tempdir();
     let d = dir.to_path_buf();
     let tokens = d.join("tokens");
-    let st = add_token(&tokens, "ali", TokenRole::Send).unwrap();
-    let rt = add_token(&tokens, "veli", TokenRole::Recv).unwrap();
+    let st = add_token(&tokens, "ali").unwrap();
     let cfg = ServerConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         state_dir: d,
@@ -57,14 +55,9 @@ pub async fn net() -> Net {
     let server = addr.to_string();
     Net {
         send_invite: Invite {
-            server: server.clone(),
-            pin,
-            token: st,
-        },
-        recv_invite: Invite {
             server,
             pin,
-            token: rt,
+            token: st,
         },
         _reload: reload,
         _dir: dir,
@@ -93,26 +86,25 @@ async fn pair(n: &Net, tamper: bool) -> (Side, Side, [u8; 32]) {
     let r_ep = bind_endpoint().unwrap();
     let s_id = Identity::generate().unwrap();
     let r_id = Identity::generate().unwrap();
-    let s_rv = rendezvous_connect(&s_ep, &n.send_invite).await.unwrap();
+    let inv = &n.send_invite;
+    let s_rv = rendezvous_connect(&s_ep, &inv.server, inv.pin, Some(inv.token))
+        .await
+        .unwrap();
     assert_eq!(s_rv.source_url, "https://example.org/src");
-    let r_rv = rendezvous_connect(&r_ep, &n.recv_invite).await.unwrap();
+    let r_rv = rendezvous_connect(&r_ep, &inv.server, inv.pin, None)
+        .await
+        .unwrap();
     let mut s_offer = offer(&s_ep, &s_id, &key, Role::Sender);
     if tamper {
         s_offer.mac[0] ^= 1;
     }
     let r_offer = offer(&r_ep, &r_id, &key, Role::Receiver);
-    let (wtx, wrx) = tokio::sync::oneshot::channel();
     let room = secret.room_id();
-    let sender = tokio::spawn(rendezvous_create(s_rv, room, s_offer, move || {
-        let _ = wtx.send(());
-    }));
-    wrx.await.unwrap();
+    let mut open = rendezvous_create(s_rv, room, s_offer, 1, 1).await.unwrap();
     let r_peer = rendezvous_join(r_rv, room, r_offer).await.unwrap();
-    let s_peer = sender.await.unwrap().unwrap();
-    assert_eq!(
-        (s_peer.name.as_str(), r_peer.name.as_str()),
-        ("veli", "ali")
-    );
+    let s_peer = open.next_peer().await.unwrap().unwrap();
+    assert!(open.next_peer().await.unwrap().is_none());
+    assert_eq!((s_peer.name.as_str(), r_peer.name.as_str()), ("", "ali"));
     (
         Side {
             ep: s_ep,
@@ -160,7 +152,7 @@ async fn bad_token_reports_server_error() {
         token: [0; 32],
         ..n.send_invite.clone()
     };
-    let res = rendezvous_connect(&ep, &inv).await;
+    let res = rendezvous_connect(&ep, &inv.server, inv.pin, Some(inv.token)).await;
     assert!(matches!(
         res,
         Err(AppError::Server(p2ps_proto::ErrorCode::Denied))
@@ -196,11 +188,12 @@ mod transfer {
     };
 
     use p2ps::{
-        Ctrl, Entry, Event, Progress, receive, recv_files, send, send_files,
+        Capacity, Ctrl, Entry, Event, Progress, receive, recv_files, send, send_files,
         transfer::{STAGING_DIR, staging_key},
     };
     use p2ps_proto::{
-        ALPN_PEER, Identity, client_config, peer_transport, read_big, server_config, write_big,
+        ALPN_PEER, Identity, Ticket, client_config, peer_transport, read_big, server_config,
+        write_big,
     };
 
     use super::{net, tempdir};
@@ -247,16 +240,17 @@ mod transfer {
         let n = net().await;
         let (stx, srx) = mpsc::channel();
         let (rtx, rrx) = mpsc::channel();
-        let sender = tokio::spawn(send(n.send_invite.clone(), inputs, stx));
+        let sender = tokio::spawn(send(
+            n.send_invite.clone(),
+            inputs,
+            Capacity::default(),
+            stx,
+        ));
         let Event::Code(code) = wait_for(&srx, |e| matches!(e, Event::Code(_))).await else {
             unreachable!()
         };
-        let receiver = tokio::spawn(receive(
-            n.recv_invite.clone(),
-            code,
-            dest.to_path_buf(),
-            rtx,
-        ));
+        let ticket = Ticket::decode(&code).unwrap();
+        let receiver = tokio::spawn(receive(ticket, dest.to_path_buf(), rtx));
         (
             Run {
                 sender,
@@ -324,6 +318,40 @@ mod transfer {
     }
 
     #[tokio::test]
+    async fn one_room_serves_several_receivers() {
+        let src = tempdir();
+        std::fs::write(src.join("a.txt"), b"herkese").unwrap();
+        let n = net().await;
+        let (stx, srx) = mpsc::channel();
+        let cap = Capacity {
+            receivers: 2,
+            per_ip: 2,
+        };
+        let sender = tokio::spawn(send(
+            n.send_invite.clone(),
+            vec![src.join("a.txt")],
+            cap,
+            stx,
+        ));
+        let Event::Code(code) = wait_for(&srx, |e| matches!(e, Event::Code(_))).await else {
+            unreachable!()
+        };
+        let dests = [tempdir(), tempdir()];
+        let mut rxs = Vec::new();
+        for d in &dests {
+            let (tx, rx) = mpsc::channel();
+            tokio::spawn(receive(Ticket::decode(&code).unwrap(), d.to_path_buf(), tx));
+            rxs.push(rx);
+        }
+        for (d, rx) in dests.iter().zip(&rxs) {
+            assert_eq!(final_event(rx).await, Event::Done(vec![d.join("a.txt")]));
+            assert_eq!(std::fs::read(d.join("a.txt")).unwrap(), b"herkese");
+        }
+        assert!(matches!(final_event(&srx).await, Event::Done(_)));
+        sender.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn name_conflict_gets_suffix() {
         let src = tempdir();
         let dest = tempdir();
@@ -347,7 +375,7 @@ mod transfer {
         let (r, _n) = start(vec![src.join("v.bin")], &dest).await;
         wait_for(
             &r.rrx,
-            |e| matches!(e, Event::Transfer(p) if p.done > 0 && p.done < p.total),
+            |e| matches!(e, Event::Transfer(_, p) if p.done > 0 && p.done < p.total),
         )
         .await;
         r.receiver.abort();
@@ -358,7 +386,8 @@ mod transfer {
         let part = std::fs::metadata(&parts[0]).unwrap().len();
         assert!(part > 0 && part < size, "{part}");
         let (r2, _n2) = start(vec![src.join("v.bin")], &dest).await;
-        let Event::Transfer(first) = wait_for(&r2.rrx, |e| matches!(e, Event::Transfer(_))).await
+        let Event::Transfer(_, first) =
+            wait_for(&r2.rrx, |e| matches!(e, Event::Transfer(..))).await
         else {
             unreachable!()
         };
@@ -389,7 +418,8 @@ mod transfer {
         let part = sparse_file(&dest.join(STAGING_DIR).join(format!("{key}.part")));
         part.set_len(size - (1 << 20)).unwrap();
         let (r, _n) = start(vec![src.join("z.img")], &dest).await;
-        let Event::Transfer(first) = wait_for(&r.rrx, |e| matches!(e, Event::Transfer(_))).await
+        let Event::Transfer(_, first) =
+            wait_for(&r.rrx, |e| matches!(e, Event::Transfer(..))).await
         else {
             unreachable!()
         };
@@ -490,11 +520,16 @@ mod transfer {
     }
 
     #[tokio::test]
-    async fn bad_code_fails() {
+    async fn unknown_room_fails() {
         let n = net().await;
         let (tx, rx) = mpsc::channel();
         let dest = tempdir();
-        receive(n.recv_invite.clone(), "ABC".into(), dest.to_path_buf(), tx).await;
+        let ticket = Ticket {
+            server: n.send_invite.server.clone(),
+            pin: n.send_invite.pin,
+            secret: [9; 16],
+        };
+        receive(ticket, dest.to_path_buf(), tx).await;
         assert_eq!(
             final_event(&rx).await,
             Event::Failed("Kod geçersiz veya süresi dolmuş.".into())
@@ -632,15 +667,20 @@ mod transfer {
 async fn waiting_sender_survives_idle_timeout() {
     let n = net().await;
     let ep = bind_endpoint().unwrap();
-    let rv = rendezvous_connect(&ep, &n.send_invite).await.unwrap();
+    let inv = &n.send_invite;
+    let rv = rendezvous_connect(&ep, &inv.server, inv.pin, Some(inv.token))
+        .await
+        .unwrap();
     let id = Identity::generate().unwrap();
     let secret = RoomSecret::random();
     let o = offer(&ep, &id, &secret.key(), Role::Sender);
-    let waiting = rendezvous_create(rv, secret.room_id(), o, || {});
-    let res = tokio::time::timeout(Duration::from_secs(35), waiting).await;
+    let mut room = rendezvous_create(rv, secret.room_id(), o, 1, 1)
+        .await
+        .unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(35), room.next_peer()).await;
     assert!(
         res.is_err(),
         "rendezvous ended early: {:?}",
-        res.map(|r| r.map(|p| p.name))
+        res.map(|r| r.map(|p| p.map(|p| p.name)))
     );
 }

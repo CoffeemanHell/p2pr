@@ -385,6 +385,33 @@ fn lock_entry(path: &Path) -> Result<EntryLock, String> {
     }
 }
 
+/// Deletes the resume data under `dest` that no running receive holds.
+pub fn clear_staging(dest: &Path) {
+    let staging = dest.join(STAGING_DIR);
+    if !std::fs::symlink_metadata(&staging).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let Ok(dir) = std::fs::read_dir(&staging) else {
+        return;
+    };
+    let keys: std::collections::BTreeSet<String> = dir
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let (key, ext) = name.split_once('.')?;
+            matches!(ext, "part" | "done" | "lock").then(|| key.to_string())
+        })
+        .collect();
+    for key in keys {
+        if let Ok(_lock) = lock_entry(&staging.join(format!("{key}.lock"))) {
+            for ext in ["part", "done"] {
+                let _ = std::fs::remove_file(staging.join(format!("{key}.{ext}")));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(&staging);
+}
+
 async fn ack(tx: &mut quinn::SendStream, index: usize, ok: bool) -> anyhow::Result<()> {
     write_big(
         tx,
@@ -399,6 +426,31 @@ async fn ack(tx: &mut quinn::SendStream, index: usize, ok: bool) -> anyhow::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_staging_spares_entries_in_use() {
+        let dest = std::env::temp_dir().join(format!("p2ps-clear-{}", std::process::id()));
+        let staging = dest.join(STAGING_DIR);
+        std::fs::create_dir_all(&staging).unwrap();
+        for f in ["a.part", "a.done", "b.part", "other.txt"] {
+            std::fs::write(staging.join(f), b"x").unwrap();
+        }
+        let held = lock_entry(&staging.join("b.lock")).unwrap();
+        clear_staging(&dest);
+        let left: std::collections::BTreeSet<_> = std::fs::read_dir(&staging)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(
+            left,
+            ["b.lock", "b.part", "other.txt"].map(String::from).into()
+        );
+        drop(held);
+        std::fs::remove_file(staging.join("other.txt")).unwrap();
+        clear_staging(&dest);
+        assert!(!staging.exists());
+        std::fs::remove_dir_all(&dest).unwrap();
+    }
 
     fn entries(n: usize, path_len: usize) -> Vec<Entry> {
         (0..n)

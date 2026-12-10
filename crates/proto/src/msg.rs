@@ -5,6 +5,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_MSG: usize = 4096;
 pub const MAX_BIG: usize = 1 << 20;
+pub const MAX_RECEIVERS: u8 = 10;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct PeerOffer {
@@ -15,9 +16,22 @@ pub struct PeerOffer {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum ClientMsg {
-    Hello { version: u16, token: [u8; 32] },
-    Create { room: [u8; 32], offer: PeerOffer },
-    Join { room: [u8; 32], offer: PeerOffer },
+    /// Without a token the session may only join.
+    Hello {
+        version: u16,
+        token: Option<[u8; 32]>,
+    },
+    /// `receivers` and `per_ip` are in `1..=MAX_RECEIVERS`, with `per_ip <= receivers`.
+    Create {
+        room: [u8; 32],
+        offer: PeerOffer,
+        receivers: u8,
+        per_ip: u8,
+    },
+    Join {
+        room: [u8; 32],
+        offer: PeerOffer,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -31,6 +45,8 @@ pub enum ServerMsg {
         offer: PeerOffer,
         peer_name: String,
     },
+    /// No more receivers can join the room.
+    Closed,
     Error(ErrorCode),
 }
 
@@ -41,6 +57,7 @@ pub enum ErrorCode {
     NoRoom,
     RateLimited,
     Busy,
+    Full,
 }
 
 impl ErrorCode {
@@ -51,6 +68,7 @@ impl ErrorCode {
             Self::NoRoom => "Kod geçersiz veya süresi dolmuş.",
             Self::RateLimited => "Çok fazla deneme. Biraz sonra tekrar dene.",
             Self::Busy => "Sunucu meşgul. Biraz sonra tekrar dene.",
+            Self::Full => "Oda dolu.",
         }
     }
 }
@@ -111,7 +129,7 @@ mod tests {
         let (mut a, mut b) = tokio::io::duplex(1 << 16);
         let m = ClientMsg::Hello {
             version: 1,
-            token: [3; 32],
+            token: Some([3; 32]),
         };
         let n = write_msg(&mut a, &m, MAX_MSG).await.unwrap();
         let (got, r): (ClientMsg, usize) = read_msg(&mut b, MAX_MSG).await.unwrap();

@@ -7,8 +7,8 @@ use std::{
 
 use anyhow::Context;
 use p2ps_proto::{
-    ALPN_SERVER, ClientMsg, ErrorCode, Invite, MAX_MSG, PROTO_VERSION, PeerOffer, ServerMsg,
-    client_config, filter_local, read_msg, write_msg,
+    ALPN_SERVER, ClientMsg, ErrorCode, MAX_MSG, PROTO_VERSION, PeerOffer, ServerMsg, client_config,
+    filter_local, read_msg, write_msg,
 };
 use socket2::{Domain, Protocol, Socket, Type};
 
@@ -91,23 +91,26 @@ pub fn local_candidate(port: u16) -> Vec<SocketAddr> {
         .unwrap_or_default()
 }
 
+/// Connects to the rendezvous server; without a token the session may only join a room.
 pub async fn rendezvous_connect(
     ep: &quinn::Endpoint,
-    invite: &Invite,
+    server: &str,
+    pin: [u8; 32],
+    token: Option<[u8; 32]>,
 ) -> Result<Rendezvous, AppError> {
-    let mut cfg = client_config(invite.pin, ALPN_SERVER, None)?;
+    let mut cfg = client_config(pin, ALPN_SERVER, None)?;
     let mut t = quinn::TransportConfig::default();
     t.keep_alive_interval(Some(KEEP_ALIVE));
     cfg.transport_config(Arc::new(t));
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&invite.server)
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(server)
         .await
-        .with_context(|| invite.server.clone())?
+        .with_context(|| server.to_string())?
         .collect();
-    let mut last = anyhow::anyhow!("{}: no address", invite.server);
+    let mut last = anyhow::anyhow!("{server}: no address");
     for addr in addrs {
         let attempt = async { anyhow::Ok(ep.connect_with(cfg.clone(), addr, "p2ps")?.await?) };
         match tokio::time::timeout(CONNECT_TIMEOUT, attempt).await {
-            Ok(Ok(conn)) => return hello(conn, invite.token).await,
+            Ok(Ok(conn)) => return hello(conn, token).await,
             Ok(Err(e)) => last = e,
             Err(_) => last = anyhow::anyhow!("{addr}: timeout"),
         }
@@ -115,7 +118,7 @@ pub async fn rendezvous_connect(
     Err(AppError::Io(last))
 }
 
-async fn hello(conn: quinn::Connection, token: [u8; 32]) -> Result<Rendezvous, AppError> {
+async fn hello(conn: quinn::Connection, token: Option<[u8; 32]>) -> Result<Rendezvous, AppError> {
     let (mut send, mut recv) = conn.open_bi().await.context("open stream")?;
     write_msg(
         &mut send,
@@ -163,20 +166,42 @@ fn peer(m: ServerMsg) -> Result<PeerInfo, AppError> {
     }
 }
 
+/// An open room on the server; yields each receiver that joins until the room closes.
+pub struct Room(Rendezvous);
+
+impl Room {
+    pub async fn next_peer(&mut self) -> Result<Option<PeerInfo>, AppError> {
+        match read(&mut self.0.recv).await? {
+            ServerMsg::Closed => Ok(None),
+            m => peer(m).map(Some),
+        }
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        self.0.conn.close(0u32.into(), b"");
+    }
+}
+
 pub async fn rendezvous_create(
     mut rv: Rendezvous,
     room: [u8; 32],
     offer: PeerOffer,
-    on_waiting: impl FnOnce(),
-) -> Result<PeerInfo, AppError> {
-    write_msg(&mut rv.send, &ClientMsg::Create { room, offer }, MAX_MSG).await?;
+    receivers: u8,
+    per_ip: u8,
+) -> Result<Room, AppError> {
+    let msg = ClientMsg::Create {
+        room,
+        offer,
+        receivers,
+        per_ip,
+    };
+    write_msg(&mut rv.send, &msg, MAX_MSG).await?;
     match read(&mut rv.recv).await? {
-        ServerMsg::Waiting => on_waiting(),
-        other => return Err(unexpected(other)),
+        ServerMsg::Waiting => Ok(Room(rv)),
+        other => Err(unexpected(other)),
     }
-    let p = peer(read(&mut rv.recv).await?);
-    rv.conn.close(0u32.into(), b"");
-    p
 }
 
 pub async fn rendezvous_join(

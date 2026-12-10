@@ -1,17 +1,14 @@
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     path::PathBuf,
     sync::mpsc,
     time::{Duration, Instant},
 };
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
-use p2ps_proto::Invite;
+use p2ps_proto::{Invite, MAX_RECEIVERS, Ticket};
 
-use crate::{
-    Event, Progress,
-    config::{self, Settings},
-};
+use crate::{Capacity, Event, Progress, transfer::clear_staging};
 
 const SPEED_WINDOW: Duration = Duration::from_secs(2);
 
@@ -21,66 +18,19 @@ enum Role {
     Receive,
 }
 
-struct Job {
-    role: Role,
-    rx: mpsc::Receiver<Event>,
-    task: tokio::task::JoinHandle<()>,
-    preparing: Option<(u64, u64)>,
-    code: Option<String>,
-    waiting: bool,
-    peer: Option<String>,
+#[derive(Default)]
+struct Peer {
+    name: String,
     connecting: bool,
     progress: Option<Progress>,
     samples: VecDeque<(Instant, u64)>,
-    done: Option<Vec<PathBuf>>,
+    done: bool,
     failed: Option<String>,
 }
 
-impl Job {
-    fn new(role: Role, rx: mpsc::Receiver<Event>, task: tokio::task::JoinHandle<()>) -> Self {
-        Self {
-            role,
-            rx,
-            task,
-            preparing: None,
-            code: None,
-            waiting: false,
-            peer: None,
-            connecting: false,
-            progress: None,
-            samples: VecDeque::new(),
-            done: None,
-            failed: None,
-        }
-    }
-
+impl Peer {
     fn finished(&self) -> bool {
-        self.done.is_some() || self.failed.is_some()
-    }
-
-    fn apply(&mut self, e: Event, source: &mut Option<String>) {
-        match e {
-            Event::Preparing { done, total } => self.preparing = Some((done, total)),
-            Event::Source(s) => *source = Some(s),
-            Event::Code(c) => self.code = Some(c),
-            Event::Waiting => self.waiting = true,
-            Event::Paired { peer } => self.peer = Some(peer),
-            Event::Connecting => self.connecting = true,
-            Event::Transfer(p) => {
-                let now = Instant::now();
-                self.samples.push_back((now, p.done));
-                while self
-                    .samples
-                    .front()
-                    .is_some_and(|(t, _)| now - *t > SPEED_WINDOW)
-                {
-                    self.samples.pop_front();
-                }
-                self.progress = Some(p);
-            }
-            Event::Done(paths) => self.done = Some(paths),
-            Event::Failed(f) => self.failed = Some(f),
-        }
+        self.done || self.failed.is_some()
     }
 
     fn speed(&self) -> Option<f64> {
@@ -91,24 +41,107 @@ impl Job {
     }
 }
 
-enum Screen {
-    Setup {
-        input: String,
-        error: Option<String>,
-    },
-    Home {
-        code: String,
-    },
-    Job(Job),
-    Settings {
-        input: String,
-        error: Option<String>,
-    },
+struct Job {
+    role: Role,
+    rx: mpsc::Receiver<Event>,
+    task: tokio::task::JoinHandle<()>,
+    receivers: u8,
+    preparing: Option<(u64, u64)>,
+    code: Option<String>,
+    waiting: bool,
+    peers: Vec<Peer>,
+    done: Option<Vec<PathBuf>>,
+    failed: Option<String>,
 }
 
+impl Job {
+    fn new(
+        role: Role,
+        receivers: u8,
+        rx: mpsc::Receiver<Event>,
+        task: tokio::task::JoinHandle<()>,
+    ) -> Self {
+        Self {
+            role,
+            rx,
+            task,
+            receivers,
+            preparing: None,
+            code: None,
+            waiting: false,
+            peers: Vec::new(),
+            done: None,
+            failed: None,
+        }
+    }
+
+    fn finished(&self) -> bool {
+        self.done.is_some() || self.failed.is_some()
+    }
+
+    fn peer(&mut self, i: usize) -> &mut Peer {
+        if self.peers.len() <= i {
+            self.peers.resize_with(i + 1, Peer::default);
+        }
+        &mut self.peers[i]
+    }
+
+    fn apply(&mut self, e: Event, source: &mut Option<String>) {
+        match e {
+            Event::Preparing { done, total } => self.preparing = Some((done, total)),
+            Event::Source(s) => *source = Some(s),
+            Event::Code(c) => self.code = Some(c),
+            Event::Waiting => self.waiting = true,
+            Event::Paired { peer, name } => self.peer(peer).name = name,
+            Event::Connecting(i) => self.peer(i).connecting = true,
+            Event::Transfer(i, p) => {
+                let peer = self.peer(i);
+                let now = Instant::now();
+                peer.samples.push_back((now, p.done));
+                while peer
+                    .samples
+                    .front()
+                    .is_some_and(|(t, _)| now - *t > SPEED_WINDOW)
+                {
+                    peer.samples.pop_front();
+                }
+                peer.progress = Some(p);
+            }
+            Event::PeerDone(i) => self.peer(i).done = true,
+            Event::PeerFailed(i, f) => self.peer(i).failed = Some(f),
+            Event::Done(paths) => self.done = Some(paths),
+            Event::Failed(f) => self.failed = Some(f),
+        }
+    }
+}
+
+enum Screen {
+    Home {
+        invite: String,
+        code: String,
+        error: Option<String>,
+    },
+    Job(Job),
+    Settings,
+}
+
+impl Screen {
+    fn home() -> Self {
+        Self::Home {
+            invite: String::new(),
+            code: String::new(),
+            error: None,
+        }
+    }
+}
+
+/// Nothing is written to disk except received files; resume data is removed on exit.
 pub struct App {
-    rt: tokio::runtime::Runtime,
-    settings: Settings,
+    rt: Option<tokio::runtime::Runtime>,
+    invite: Option<Invite>,
+    download_dir: PathBuf,
+    used_dirs: BTreeSet<PathBuf>,
+    capacity: Capacity,
     screen: Screen,
     source: Option<String>,
     hint: Option<&'static str>,
@@ -117,43 +150,27 @@ pub struct App {
 impl App {
     pub fn new(ctx: &egui::Context) -> anyhow::Result<Self> {
         apply_theme(ctx);
-        let settings = config::load();
-        let screen = match settings.invite.as_deref().and_then(Invite::decode) {
-            Some(_) => Screen::Home {
-                code: String::new(),
-            },
-            None => Screen::Setup {
-                input: String::new(),
-                error: None,
-            },
-        };
+        let download_dir = directories::UserDirs::new()
+            .and_then(|d| d.download_dir().map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("."));
+        clear_staging(&download_dir);
         Ok(Self {
-            rt: tokio::runtime::Runtime::new()?,
-            settings,
-            screen,
+            rt: Some(tokio::runtime::Runtime::new()?),
+            invite: None,
+            download_dir,
+            used_dirs: BTreeSet::new(),
+            capacity: Capacity::default(),
+            screen: Screen::home(),
             source: None,
-            hint: config::rmem_hint(),
+            hint: crate::config::rmem_hint(),
         })
-    }
-
-    fn invite(&self) -> Option<Invite> {
-        self.settings.invite.as_deref().and_then(Invite::decode)
-    }
-
-    fn download_dir(&self) -> PathBuf {
-        self.settings
-            .download_dir
-            .clone()
-            .or_else(|| {
-                directories::UserDirs::new().and_then(|d| d.download_dir().map(PathBuf::from))
-            })
-            .unwrap_or_else(|| PathBuf::from("."))
     }
 
     fn start(
         &mut self,
         ctx: &egui::Context,
         role: Role,
+        receivers: u8,
         run: impl FnOnce(mpsc::Sender<Event>) -> tokio::task::JoinHandle<()>,
     ) {
         let (tx, rx_inner) = mpsc::channel();
@@ -167,41 +184,53 @@ impl App {
                 ctx.request_repaint();
             }
         });
-        self.screen = Screen::Job(Job::new(role, rx, run(tx)));
+        self.screen = Screen::Job(Job::new(role, receivers, rx, run(tx)));
+    }
+
+    fn handle(&self) -> tokio::runtime::Handle {
+        self.rt
+            .as_ref()
+            .expect("runtime lives until drop")
+            .handle()
+            .clone()
     }
 
     fn start_send(&mut self, ctx: &egui::Context, inputs: Vec<PathBuf>) {
-        let Some(invite) = self.invite() else { return };
-        let rt = self.rt.handle().clone();
-        self.start(ctx, Role::Send, move |tx| {
-            rt.spawn(crate::send(invite, inputs, tx))
+        let Some(invite) = self.invite.clone() else {
+            return;
+        };
+        let (rt, capacity) = (self.handle(), self.capacity);
+        self.start(ctx, Role::Send, capacity.receivers, move |tx| {
+            rt.spawn(crate::send(invite, inputs, capacity, tx))
         });
     }
 
-    fn start_receive(&mut self, ctx: &egui::Context, code: String) {
-        let Some(invite) = self.invite() else { return };
-        let dest = self.download_dir();
-        let rt = self.rt.handle().clone();
-        self.start(ctx, Role::Receive, move |tx| {
-            rt.spawn(crate::receive(invite, code, dest, tx))
+    fn start_receive(&mut self, ctx: &egui::Context, ticket: Ticket) {
+        let dest = self.download_dir.clone();
+        self.used_dirs.insert(dest.clone());
+        let rt = self.handle();
+        self.start(ctx, Role::Receive, 1, move |tx| {
+            rt.spawn(crate::receive(ticket, dest, tx))
         });
     }
 
-    fn save_invite(&mut self, input: &str) -> Result<(), String> {
-        let trimmed = input.trim();
-        if Invite::decode(trimmed).is_none() {
-            return Err("Davet geçersiz.".into());
+    fn home_error(&mut self, e: &str) {
+        if let Screen::Home { error, .. } = &mut self.screen {
+            *error = Some(e.to_string());
         }
-        let old = self.settings.invite.replace(trimmed.to_string());
-        config::save(&self.settings).map_err(|e| {
-            self.settings.invite = old;
-            save_failed(&e)
-        })
     }
+}
 
-    fn show_error(&mut self, e: String) {
-        if let Screen::Setup { error, .. } | Screen::Settings { error, .. } = &mut self.screen {
-            *error = Some(e);
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Screen::Job(job) = &self.screen {
+            job.task.abort();
+        }
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_timeout(Duration::from_secs(2));
+        }
+        for dir in &self.used_dirs {
+            clear_staging(dir);
         }
     }
 }
@@ -234,14 +263,24 @@ impl eframe::App for App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         page(ui, |ui| match &mut self.screen {
-                            Screen::Setup { input, error } => setup(ui, input, error.as_deref()),
-                            Screen::Home { code } => home(ui, code, self.hint),
-                            Screen::Job(job) => job_view(ui, job),
-                            Screen::Settings { input, error } => settings(
+                            Screen::Home {
+                                invite,
+                                code,
+                                error,
+                            } => home(
                                 ui,
-                                input,
+                                self.invite.is_some(),
+                                invite,
+                                code,
+                                &mut self.capacity,
                                 error.as_deref(),
-                                &self.settings,
+                                self.hint,
+                            ),
+                            Screen::Job(job) => job_view(ui, job),
+                            Screen::Settings => settings(
+                                ui,
+                                self.invite.as_ref(),
+                                &self.download_dir,
                                 self.source.as_deref(),
                             ),
                         })
@@ -259,10 +298,14 @@ impl App {
     fn act(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::None => {}
-            Action::SaveInvite(s) => match self.save_invite(&s) {
-                Ok(()) => self.go_home(),
-                Err(e) => self.show_error(e),
+            Action::UseInvite(s) => match Invite::decode(&s) {
+                Some(i) => {
+                    self.invite = Some(i);
+                    self.screen = Screen::home();
+                }
+                None => self.home_error("Davet geçersiz."),
             },
+            Action::ForgetInvite => self.invite = None,
             Action::PickFiles => {
                 if let Some(files) = rfd::FileDialog::new().pick_files() {
                     self.start_send(ctx, files);
@@ -273,45 +316,34 @@ impl App {
                     self.start_send(ctx, dirs);
                 }
             }
-            Action::Begin(code) => self.start_receive(ctx, code),
+            Action::Begin(code) => match Ticket::decode(&code) {
+                Some(t) => self.start_receive(ctx, t),
+                None => self.home_error("Oda kodu geçersiz."),
+            },
             Action::Cancel => {
                 if let Screen::Job(job) = &self.screen {
                     job.task.abort();
                 }
-                self.go_home();
+                self.screen = Screen::home();
             }
-            Action::Home => self.go_home(),
-            Action::OpenSettings => {
-                self.screen = Screen::Settings {
-                    input: self.settings.invite.clone().unwrap_or_default(),
-                    error: None,
-                }
-            }
+            Action::Home => self.screen = Screen::home(),
+            Action::OpenSettings => self.screen = Screen::Settings,
             Action::PickDownloadDir => {
                 if let Some(dir) = rfd::FileDialog::new()
-                    .set_directory(self.download_dir())
+                    .set_directory(&self.download_dir)
                     .pick_folder()
                 {
-                    let old = self.settings.download_dir.replace(dir);
-                    if let Err(e) = config::save(&self.settings) {
-                        self.settings.download_dir = old;
-                        self.show_error(save_failed(&e));
-                    }
+                    self.download_dir = dir;
                 }
             }
         }
-    }
-
-    fn go_home(&mut self) {
-        self.screen = Screen::Home {
-            code: String::new(),
-        };
     }
 }
 
 enum Action {
     None,
-    SaveInvite(String),
+    UseInvite(String),
+    ForgetInvite,
     PickFiles,
     PickFolders,
     Begin(String),
@@ -419,18 +451,18 @@ fn title_bar(ui: &mut egui::Ui, screen: &Screen) -> Action {
     ui.horizontal(|ui| {
         ui.label(RichText::new("p2ps").strong());
         let title = match screen {
-            Screen::Settings { .. } => Some("Ayarlar"),
+            Screen::Settings => Some("Ayarlar"),
             Screen::Job(job) if job.role == Role::Send => Some("Gönder"),
             Screen::Job(_) => Some("Al"),
-            _ => None,
+            Screen::Home { .. } => None,
         };
         if let Some(t) = title {
             ui.label(RichText::new(format!("/  {t}")).color(MUTED));
         }
         let (label, target) = match screen {
             Screen::Home { .. } => ("Ayarlar", Action::OpenSettings),
-            Screen::Settings { .. } => ("Kapat", Action::Home),
-            _ => return,
+            Screen::Settings => ("Kapat", Action::Home),
+            Screen::Job(_) => return,
         };
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ghost(ui, label).clicked() {
@@ -507,42 +539,59 @@ fn colored(ui: &mut egui::Ui, text: &str, color: Color32) {
     ui.label(RichText::new(text).color(color));
 }
 
-fn save_failed(e: &anyhow::Error) -> String {
-    format!("Ayarlar kaydedilemedi: {e:#}")
-}
-
-fn setup(ui: &mut egui::Ui, value: &mut String, error: Option<&str>) -> Action {
-    section(ui, "Davet");
-    ui.label(RichText::new("Yöneticinin verdiği davet satırını yapıştır.").color(MUTED));
-    let (_, save) = field_row(ui, value, "p2ps1:…", true, "Kaydet", true);
-    if let Some(e) = error {
-        colored(ui, e, DANGER);
-    }
-    if save {
-        Action::SaveInvite(value.clone())
-    } else {
-        Action::None
-    }
-}
-
-fn home(ui: &mut egui::Ui, code: &mut String, hint: Option<&str>) -> Action {
+fn home(
+    ui: &mut egui::Ui,
+    has_invite: bool,
+    invite: &mut String,
+    code: &mut String,
+    capacity: &mut Capacity,
+    error: Option<&str>,
+    hint: Option<&str>,
+) -> Action {
     let mut action = Action::None;
-    section(ui, "Gönder");
-    ui.horizontal(|ui| {
-        if primary(ui, "Dosya seç…").clicked() {
-            action = Action::PickFiles;
-        }
-        if button(ui, "Klasör seç…").clicked() {
-            action = Action::PickFolders;
-        }
-    });
-    divider(ui);
     section(ui, "Al");
     let ready = !code.trim().is_empty();
-    let (field, start) = field_row(ui, code, "Kodu yapıştır", true, "Başla", ready);
+    let (field, start) = field_row(ui, code, "Oda kodunu yapıştır", true, "Katıl", ready);
     let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     if ready && (start || enter) {
         action = Action::Begin(code.trim().to_string());
+    }
+    divider(ui);
+    section(ui, "Gönder");
+    if has_invite {
+        ui.horizontal(|ui| {
+            if primary(ui, "Dosya seç…").clicked() {
+                action = Action::PickFiles;
+            }
+            if button(ui, "Klasör seç…").clicked() {
+                action = Action::PickFolders;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Alıcı").color(MUTED));
+            ui.add(egui::DragValue::new(&mut capacity.receivers).range(1..=MAX_RECEIVERS));
+            ui.add_space(8.0);
+            ui.label(RichText::new("IP başına").color(MUTED));
+            ui.add(egui::DragValue::new(&mut capacity.per_ip).range(1..=capacity.receivers));
+        });
+        capacity.per_ip = capacity.per_ip.min(capacity.receivers);
+    } else {
+        ui.label(RichText::new("Göndermek için yöneticinin verdiği daveti yapıştır.").color(MUTED));
+        if field_row(
+            ui,
+            invite,
+            "p2ps1:…",
+            true,
+            "Kullan",
+            !invite.trim().is_empty(),
+        )
+        .1
+        {
+            action = Action::UseInvite(invite.trim().to_string());
+        }
+    }
+    if let Some(e) = error {
+        colored(ui, e, DANGER);
     }
     if let Some(h) = hint {
         divider(ui);
@@ -550,7 +599,6 @@ fn home(ui: &mut egui::Ui, code: &mut String, hint: Option<&str>) -> Action {
     }
     action
 }
-
 fn human_bytes(n: f64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut v = n;
@@ -587,13 +635,77 @@ fn bar(ui: &mut egui::Ui, frac: f32) {
     );
 }
 
+fn peer_row(ui: &mut egui::Ui, label: &str, p: &Peer) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).color(MUTED));
+        if !p.name.is_empty() {
+            ui.label(RichText::new(&p.name).strong());
+        }
+    });
+    if let Some(f) = &p.failed {
+        colored(ui, f, DANGER);
+    } else if p.done {
+        colored(ui, "Tamamlandı.", SUCCESS);
+    } else if let Some(pr) = p.progress {
+        let frac = if pr.total == 0 {
+            1.0
+        } else {
+            pr.done as f32 / pr.total as f32
+        };
+        bar(ui, frac);
+        let mut line = format!(
+            "%{:.0} · {} / {}",
+            frac * 100.0,
+            human_bytes(pr.done as f64),
+            human_bytes(pr.total as f64)
+        );
+        if let Some(speed) = p.speed().filter(|s| *s > 0.0) {
+            line += &format!(
+                " · {}/s · kalan {}",
+                human_bytes(speed),
+                human_duration((pr.total - pr.done) as f64 / speed)
+            );
+        }
+        ui.label(RichText::new(line).small().color(MUTED));
+    } else if p.connecting {
+        status(ui, "Doğrudan bağlantı kuruluyor…");
+    }
+}
+
 fn job_view(ui: &mut egui::Ui, job: &Job) -> Action {
     let sending = job.role == Role::Send;
-    if let Some(peer) = &job.peer {
+    if let Some(code) = job.code.as_ref().filter(|_| !job.finished()) {
+        section(ui, "Oda kodu");
         ui.horizontal(|ui| {
-            ui.label(RichText::new(if sending { "Alıcı" } else { "Gönderen" }).color(MUTED));
-            ui.label(RichText::new(peer).strong());
+            let w = ui.available_width() - 90.0;
+            egui::Frame::new()
+                .fill(FIELD)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(RADIUS)
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_width(w);
+                    ui.add(
+                        egui::Label::new(RichText::new(code).monospace().color(TEXT)).truncate(),
+                    );
+                });
+            if button(ui, "Kopyala").clicked() {
+                ui.ctx().copy_text(code.clone());
+            }
         });
+        let joined = job.peers.len();
+        if job.waiting && joined < job.receivers as usize {
+            status(ui, &format!("Alıcı bekleniyor… {joined}/{}", job.receivers));
+        }
+        divider(ui);
+    }
+    for (i, p) in job.peers.iter().enumerate() {
+        let label = if sending {
+            format!("Alıcı {}", i + 1)
+        } else {
+            "Gönderen".to_string()
+        };
+        peer_row(ui, &label, p);
     }
     if let Some(f) = &job.failed {
         colored(ui, f, DANGER);
@@ -614,100 +726,69 @@ fn job_view(ui: &mut egui::Ui, job: &Job) -> Action {
                     }
                 });
         }
-    } else if let Some(p) = job.progress {
-        let frac = if p.total == 0 {
-            1.0
-        } else {
-            p.done as f32 / p.total as f32
-        };
-        bar(ui, frac);
-        let mut line = format!(
-            "%{:.0} · {} / {}",
-            frac * 100.0,
-            human_bytes(p.done as f64),
-            human_bytes(p.total as f64)
-        );
-        if let Some(speed) = job.speed().filter(|s| *s > 0.0) {
-            line += &format!(
-                " · {}/s · kalan {}",
-                human_bytes(speed),
-                human_duration((p.total - p.done) as f64 / speed)
-            );
-        }
-        ui.label(RichText::new(line).small().color(MUTED));
-    } else if job.connecting {
-        status(ui, "Doğrudan bağlantı kuruluyor…");
-    } else if let Some(code) = &job.code {
-        section(ui, "Kod");
-        ui.horizontal(|ui| {
-            egui::Frame::new()
-                .fill(FIELD)
-                .stroke(Stroke::new(1.0, BORDER))
-                .corner_radius(RADIUS)
-                .inner_margin(Margin::symmetric(8, 5))
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(RichText::new(code).monospace().color(TEXT))
-                            .selectable(true),
-                    );
-                });
-            if button(ui, "Kopyala").clicked() {
-                ui.ctx().copy_text(code.clone());
+    } else if job.peers.is_empty() && job.code.is_none() {
+        match job.preparing {
+            Some((done, total)) => {
+                let frac = if total == 0 {
+                    1.0
+                } else {
+                    done as f32 / total as f32
+                };
+                status(ui, &format!("Hazırlanıyor… %{:.0}", frac * 100.0));
+                bar(ui, frac);
             }
-        });
-        if job.waiting {
-            status(ui, "Alıcı bekleniyor…");
+            None => status(ui, "Sunucuya bağlanılıyor…"),
         }
-    } else if let Some((done, total)) = job.preparing {
-        let frac = if total == 0 {
-            1.0
-        } else {
-            done as f32 / total as f32
-        };
-        status(ui, &format!("Hazırlanıyor… %{:.0}", frac * 100.0));
-        bar(ui, frac);
-    } else {
-        status(ui, "Sunucuya bağlanılıyor…");
     }
     divider(ui);
     if job.finished() {
         if primary(ui, "Ana ekran").clicked() {
             return Action::Home;
         }
-    } else if button(ui, "İptal").clicked() {
-        return Action::Cancel;
+    } else {
+        let idle = !job.peers.is_empty() && job.peers.iter().all(Peer::finished);
+        if button(ui, if idle { "Bitir" } else { "İptal" }).clicked() {
+            return Action::Cancel;
+        }
     }
     Action::None
 }
 
 fn settings(
     ui: &mut egui::Ui,
-    value: &mut String,
-    error: Option<&str>,
-    s: &Settings,
+    invite: Option<&Invite>,
+    download_dir: &std::path::Path,
     source: Option<&str>,
 ) -> Action {
     let mut action = Action::None;
     section(ui, "Davet");
-    if field_row(ui, value, "p2ps1:…", true, "Kaydet", true).1 {
-        action = Action::SaveInvite(value.clone());
-    }
-    if let Some(e) = error {
-        colored(ui, e, DANGER);
-    }
+    ui.horizontal(|ui| match invite {
+        Some(i) => {
+            if button(ui, "Unut").clicked() {
+                action = Action::ForgetInvite;
+            }
+            ui.label(RichText::new(&i.server).monospace());
+        }
+        None => {
+            ui.label(RichText::new("Yok").color(MUTED));
+        }
+    });
     divider(ui);
     section(ui, "İndirme klasörü");
     ui.horizontal(|ui| {
         if button(ui, "Değiştir").clicked() {
             action = Action::PickDownloadDir;
         }
-        let dir = s
-            .download_dir
-            .as_ref()
-            .map(|d| d.display().to_string())
-            .unwrap_or_else(|| "İndirilenler".into());
-        ui.add(egui::Label::new(RichText::new(dir).monospace()).truncate());
+        ui.add(
+            egui::Label::new(RichText::new(download_dir.display().to_string()).monospace())
+                .truncate(),
+        );
     });
+    ui.label(
+        RichText::new("Hiçbir ayar diske yazılmaz; uygulama kapanınca davet ve seçimler unutulur.")
+            .small()
+            .color(MUTED),
+    );
     divider(ui);
     section(ui, "Hakkında");
     ui.label(

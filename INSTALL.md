@@ -28,10 +28,10 @@ The server listens on UDP 7700, which must be open in the firewall. `deploy/nfta
 ## Token commands
 
 ```sh
-sudo -u p2ps p2ps-server token add alice --role both --public p2p.example.org:7700
+sudo -u p2ps p2ps-server token add alice --public p2p.example.org:7700
 sudo -u p2ps p2ps-server token list
 sudo -u p2ps p2ps-server token revoke alice
 sudo systemctl reload p2ps
 ```
 
-`add` prints the invite line to hand to the user. Roles: `send`, `recv`, `both`. The token file stores only the BLAKE3 digest of each token.
+`add` prints the invite line to hand to the sender; receivers need no token. The token file stores only the BLAKE3 digest of each token.

@@ -1,6 +1,3 @@
-use std::sync::LazyLock;
-
-use data_encoding::Encoding;
 use ring::rand::{SecureRandom, SystemRandom};
 
 pub struct RoomSecret(pub [u8; 16]);
@@ -11,43 +8,11 @@ pub enum Role {
     Receiver = 1,
 }
 
-const CODE_LEN: usize = 26;
-
-static CROCKFORD: LazyLock<Encoding> = LazyLock::new(|| {
-    let mut spec = data_encoding::Specification::new();
-    spec.symbols.push_str("0123456789ABCDEFGHJKMNPQRSTVWXYZ");
-    spec.translate.from.push_str("abcdefghjkmnpqrstvwxyzoOiIlL");
-    spec.translate.to.push_str("ABCDEFGHJKMNPQRSTVWXYZ001111");
-    spec.check_trailing_bits = true;
-    spec.encoding().expect("valid base32 spec")
-});
-
 impl RoomSecret {
     pub fn random() -> Self {
         let mut b = [0u8; 16];
         SystemRandom::new().fill(&mut b).expect("system RNG");
         Self(b)
-    }
-
-    pub fn to_code(&self) -> String {
-        let s = CROCKFORD.encode(&self.0);
-        [&s[0..5], &s[5..10], &s[10..15], &s[15..20], &s[20..]].join("-")
-    }
-
-    pub fn parse_code(s: &str) -> Option<Self> {
-        let clean: String = s
-            .chars()
-            .filter(|c| !c.is_whitespace() && *c != '-')
-            .collect();
-        if clean.len() != CODE_LEN {
-            return None;
-        }
-        CROCKFORD
-            .decode(clean.as_bytes())
-            .ok()?
-            .try_into()
-            .ok()
-            .map(Self)
     }
 
     pub fn room_id(&self) -> [u8; 32] {
@@ -73,31 +38,6 @@ pub fn verify_peer_mac(key: &[u8; 32], role: Role, fp: &[u8; 32], mac: &[u8; 32]
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn code_roundtrip() {
-        let s = RoomSecret::random();
-        let c = s.to_code();
-        assert_eq!(c.len(), 30);
-        assert_eq!(c.matches('-').count(), 4);
-        assert_eq!(RoomSecret::parse_code(&c).unwrap().room_id(), s.room_id());
-    }
-
-    #[test]
-    fn code_parse_is_forgiving() {
-        let s = RoomSecret([0u8; 16]);
-        let c = s.to_code();
-        let messy = format!(
-            "  {} ",
-            c.replace('0', "o").replace('-', " ").to_lowercase()
-        );
-        assert_eq!(RoomSecret::parse_code(&messy).unwrap().0, [0u8; 16]);
-        let s = RoomSecret([0xff; 16]);
-        let c = s.to_code().replace('1', "l");
-        assert_eq!(RoomSecret::parse_code(&c).map(|r| r.0), Some([0xff; 16]));
-        assert!(RoomSecret::parse_code("ABC").is_none());
-        assert!(RoomSecret::parse_code(&"U".repeat(26)).is_none());
-    }
 
     #[test]
     fn room_id_and_key_differ_and_are_stable() {
