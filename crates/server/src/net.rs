@@ -26,6 +26,8 @@ use crate::{
 const MAX_CONNS: usize = 500;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// An address proof is valid for one to two of these.
+const PROOF_SLOT: Duration = Duration::from_secs(30);
 const BYTE_BUDGET: usize = 16 * 1024;
 const GC_EVERY: Duration = Duration::from_secs(30);
 
@@ -54,8 +56,13 @@ struct State {
     source_url: String,
     proof_key: [u8; 32],
     conns: Arc<Semaphore>,
-    #[cfg(unix)]
     started: Instant,
+}
+
+impl State {
+    fn proof_slot(&self) -> u64 {
+        self.started.elapsed().as_secs() / PROOF_SLOT.as_secs()
+    }
 }
 
 pub async fn run(cfg: ServerConfig, reload: impl Stream<Item = ()> + Unpin) -> anyhow::Result<()> {
@@ -105,7 +112,6 @@ async fn start(cfg: ServerConfig) -> anyhow::Result<(quinn::Endpoint, Arc<State>
         source_url: cfg.source_url,
         proof_key,
         conns: Arc::new(Semaphore::new(MAX_CONNS)),
-        #[cfg(unix)]
         started: Instant::now(),
     });
     #[cfg(unix)]
@@ -343,7 +349,7 @@ async fn session(
         source_url: state.source_url.clone(),
         observed: Observed {
             addr,
-            proof: *proof(state, addr).as_bytes(),
+            proof: *proof(&state.proof_key, addr, state.proof_slot()).as_bytes(),
         },
     })
     .await?;
@@ -351,7 +357,7 @@ async fn session(
     let req = tokio::time::timeout(REQUEST_TIMEOUT, async {
         let mut req = io.read().await?;
         if let ClientMsg::Also(o) = req {
-            if proof(state, o.addr) == o.proof {
+            if proven(&state.proof_key, &o, state.proof_slot()) {
                 observed.push(o.addr);
             }
             req = io.read().await?;
@@ -382,9 +388,15 @@ async fn session(
 }
 
 /// Shows that the server saw a client at `addr`, so that nobody can send peers to a third party.
-// shortcut: valid until the server restarts, add a time when addresses must not be reusable
-fn proof(state: &State, addr: SocketAddr) -> blake3::Hash {
-    blake3::keyed_hash(&state.proof_key, addr.to_string().as_bytes())
+fn proof(key: &[u8; 32], addr: SocketAddr, slot: u64) -> blake3::Hash {
+    blake3::keyed_hash(key, format!("{slot} {addr}").as_bytes())
+}
+
+/// Accepts proofs of the current and the previous slot, as `addr` may belong to someone else later.
+fn proven(key: &[u8; 32], o: &Observed, slot: u64) -> bool {
+    [slot, slot.saturating_sub(1)]
+        .iter()
+        .any(|s| proof(key, o.addr, *s) == o.proof)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -508,6 +520,19 @@ async fn join(
 mod tests {
     use super::*;
     use crate::tokens::{add_token, revoke_token, tempdir};
+
+    #[test]
+    fn address_proof_expires() {
+        let key = [1; 32];
+        let addr = "203.0.113.9:443".parse().unwrap();
+        let o = Observed {
+            addr,
+            proof: *proof(&key, addr, 5).as_bytes(),
+        };
+        assert!(proven(&key, &o, 5) && proven(&key, &o, 6));
+        assert!(!proven(&key, &o, 7));
+        assert!(!proven(&[2; 32], &o, 5));
+    }
 
     #[test]
     fn waiting_reload_reads_the_latest_tokens() {
