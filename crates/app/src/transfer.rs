@@ -327,7 +327,7 @@ async fn recv_inner(
             continue;
         }
         let part = &parts[index];
-        let _lock = match held[index].take() {
+        let lock = match held[index].take() {
             Some(l) => l,
             None => lock_staged(dest, &keys[index])
                 .await
@@ -360,6 +360,8 @@ async fn recv_inner(
         );
         let rel_parent = rel.parent().map(Path::to_path_buf).unwrap_or_default();
         let fin = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+            // Held here because this task outlives a cancelled receive.
+            let _lock = lock;
             create_dirs_within(&fin_dir, &rel_parent)?;
             let fin = publish(&part, &target)?;
             let rel: Vec<_> = fin
@@ -462,11 +464,15 @@ impl Drop for EntryLock {
 
 /// Whether files staged under `dest` can be published by hard link.
 async fn can_link(dest: &Path) -> Result<bool, String> {
-    let _lock = lock_staged(dest, "probe").await?;
+    let lock = lock_staged(dest, "probe").await?;
     let staging = dest.join(STAGING_DIR);
-    tokio::task::spawn_blocking(move || links_work(&staging))
-        .await
-        .map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || {
+        // Held here because this task outlives a cancelled receive.
+        let _lock = lock;
+        links_work(&staging)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Locks an entry of `dest`. Another client's cleanup may remove the empty staging directory or
