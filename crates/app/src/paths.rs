@@ -10,6 +10,8 @@ pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_DEPTH: usize = 64;
 // Leaves room for the " (n)" suffix added on name conflicts.
 const MAX_COMPONENT_BYTES: usize = 240;
+/// Filesystem name limit; leaves room for the ` (n)` suffix `unique_path` adds.
+const MAX_NAME_BYTES: usize = 255;
 
 fn spoofing(c: char) -> bool {
     matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}'..='\u{200F}' | '\u{FEFF}')
@@ -38,8 +40,11 @@ fn reserved(component: &str) -> bool {
 }
 
 fn valid_component(c: &str) -> bool {
+    c.len() <= MAX_COMPONENT_BYTES && valid_name(c)
+}
+
+fn valid_name(c: &str) -> bool {
     !c.is_empty()
-        && c.len() <= MAX_COMPONENT_BYTES
         && c != "."
         && c != ".."
         && !c.ends_with('.')
@@ -51,12 +56,26 @@ fn valid_component(c: &str) -> bool {
 }
 
 pub fn sanitize(rel: &str) -> Option<PathBuf> {
+    sanitize_with(rel, MAX_COMPONENT_BYTES)
+}
+
+/// Like `sanitize`, but the file name may be longer by the suffix `unique_path` adds.
+pub fn sanitize_published(rel: &str) -> Option<PathBuf> {
+    sanitize_with(rel, MAX_NAME_BYTES)
+}
+
+fn sanitize_with(rel: &str, last_max: usize) -> Option<PathBuf> {
     if rel.len() > MAX_PATH_BYTES || rel.split('/').count() > MAX_DEPTH {
         return None;
     }
     let mut out = PathBuf::new();
-    for c in rel.split('/') {
-        if !valid_component(c) {
+    let mut parts = rel.split('/').peekable();
+    while let Some(c) = parts.next() {
+        let ok = match parts.peek() {
+            Some(_) => valid_component(c),
+            None => c.len() <= last_max && valid_name(c),
+        };
+        if !ok {
             return None;
         }
         out.push(c);
@@ -257,6 +276,19 @@ pub fn create_fresh(p: &Path) -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn published_names_may_carry_a_conflict_suffix() {
+        let long = format!("{}.txt", "a".repeat(236));
+        let suffixed = format!("{} (1).txt", "a".repeat(236));
+        assert!(sanitize(&format!("d/{long}")).is_some());
+        assert!(sanitize(&format!("d/{suffixed}")).is_none());
+        assert!(sanitize_published(&format!("d/{suffixed}")).is_some());
+        assert!(sanitize_published(&format!("{}/x", "a".repeat(241))).is_none());
+        for bad in ["../x", "/etc/passwd", "d/../x", "", &"a".repeat(256)] {
+            assert!(sanitize_published(bad).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn copy_new_never_replaces_existing() {

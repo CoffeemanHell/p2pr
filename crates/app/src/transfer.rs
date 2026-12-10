@@ -14,8 +14,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use crate::{
     manifest::{Entry, hash_file},
     paths::{
-        create_dirs_within, create_fresh, mark_of_the_web, publish, sanitize, streams_unsupported,
-        validate_manifest,
+        create_dirs_within, create_fresh, mark_of_the_web, publish, sanitize_published,
+        streams_unsupported, validate_manifest,
     },
 };
 
@@ -165,7 +165,7 @@ fn read_record(dest: &Path, done: &Path) -> Option<PathBuf> {
     if !std::fs::symlink_metadata(done).ok()?.is_file() {
         return None;
     }
-    let rel = sanitize(&std::fs::read_to_string(done).ok()?)?;
+    let rel = sanitize_published(&std::fs::read_to_string(done).ok()?)?;
     let mut cur = dest.to_path_buf();
     for c in rel.parent()?.components() {
         cur.push(c);
