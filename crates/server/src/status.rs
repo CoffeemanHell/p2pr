@@ -3,7 +3,7 @@ use std::{
     fs::File,
     io::ErrorKind,
     net::{IpAddr, SocketAddr},
-    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    os::unix::fs::{FileTypeExt, PermissionsExt},
     path::Path,
     time::Duration,
 };
@@ -76,7 +76,9 @@ pub(crate) async fn bind(path: &Path) -> anyhow::Result<Socket> {
         }
         let l = UnixListener::bind(path)?;
         fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
-        Ok::<_, std::io::Error>((l, fs::metadata(path).await?.uid()))
+        // Our own user, read from a socket pair because the path could be replaced.
+        let owner = UnixStream::pair()?.0.peer_cred()?.uid();
+        Ok::<_, std::io::Error>((l, owner))
     };
     let (listener, owner) = inner.await.with_context(|| path.display().to_string())?;
     Ok(Socket {
