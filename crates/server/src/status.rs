@@ -1,6 +1,7 @@
 //! Local control socket: reports the live state and reloads the tokens.
 use std::{
     fs::File,
+    io::ErrorKind,
     net::{IpAddr, SocketAddr},
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::Path,
@@ -61,10 +62,11 @@ pub(crate) fn bind(path: &Path) -> anyhow::Result<Socket> {
     let inner = || {
         if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
             // Another program may listen here without our lock.
-            if std::os::unix::net::UnixStream::connect(path).is_ok() {
-                return Err(std::io::ErrorKind::AddrInUse.into());
+            match std::os::unix::net::UnixStream::connect(path) {
+                Ok(_) => return Err(ErrorKind::AddrInUse.into()),
+                Err(e) if e.kind() == ErrorKind::ConnectionRefused => std::fs::remove_file(path)?,
+                Err(e) => return Err(e),
             }
-            std::fs::remove_file(path)?;
         }
         let l = UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
@@ -145,6 +147,12 @@ mod tests {
         let path = tempdir().join("s.sock");
         let _other = UnixListener::bind(&path).unwrap();
         assert!(bind(&path).is_err());
+        assert!(UnixStream::connect(&path).await.is_ok());
+
+        let mode = std::fs::Permissions::from_mode;
+        std::fs::set_permissions(&path, mode(0)).unwrap();
+        assert!(bind(&path).is_err());
+        std::fs::set_permissions(&path, mode(0o600)).unwrap();
         assert!(UnixStream::connect(&path).await.is_ok());
     }
 
