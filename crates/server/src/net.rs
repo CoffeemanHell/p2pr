@@ -33,6 +33,8 @@ pub struct ServerConfig {
     pub state_dir: PathBuf,
     pub tokens: PathBuf,
     pub source_url: String,
+    /// Where to open the control socket (Unix only).
+    pub status: Option<PathBuf>,
 }
 
 pub struct ReloadHandle(mpsc::UnboundedSender<()>);
@@ -50,10 +52,12 @@ struct State {
     limits: Mutex<Limits>,
     source_url: String,
     conns: Arc<Semaphore>,
+    #[cfg(unix)]
+    started: Instant,
 }
 
 pub async fn run(cfg: ServerConfig, reload: impl Stream<Item = ()> + Unpin) -> anyhow::Result<()> {
-    let (ep, state) = start(cfg)?;
+    let (ep, state) = start(cfg).await?;
     info!("event=start addr={}", ep.local_addr()?);
     serve(ep, state, reload).await;
     Ok(())
@@ -63,7 +67,7 @@ pub async fn spawn_for_test(
     cfg: ServerConfig,
 ) -> anyhow::Result<(SocketAddr, [u8; 32], ReloadHandle)> {
     let pin = load_or_create_identity(&cfg.state_dir)?.fp;
-    let (ep, state) = start(cfg)?;
+    let (ep, state) = start(cfg).await?;
     let addr = ep.local_addr()?;
     let (tx, rx) = mpsc::unbounded_channel();
     let reload =
@@ -72,7 +76,7 @@ pub async fn spawn_for_test(
     Ok((addr, pin, ReloadHandle(tx)))
 }
 
-fn start(cfg: ServerConfig) -> anyhow::Result<(quinn::Endpoint, Arc<State>)> {
+async fn start(cfg: ServerConfig) -> anyhow::Result<(quinn::Endpoint, Arc<State>)> {
     if cfg.source_url.is_empty() {
         bail!("--source-url is required");
     }
@@ -94,8 +98,33 @@ fn start(cfg: ServerConfig) -> anyhow::Result<(quinn::Endpoint, Arc<State>)> {
         limits: Mutex::new(Limits::default()),
         source_url: cfg.source_url,
         conns: Arc::new(Semaphore::new(MAX_CONNS)),
+        #[cfg(unix)]
+        started: Instant::now(),
     });
+    #[cfg(unix)]
+    if let Some(path) = cfg.status {
+        open_status(&path, ep.local_addr()?, &state).await;
+    }
     Ok((ep, state))
+}
+
+#[cfg(unix)]
+async fn open_status(path: &std::path::Path, listen: SocketAddr, state: &Arc<State>) {
+    use crate::status::{Reply, Request, Status, bind, serve};
+    let socket = match bind(path).await {
+        Ok(s) => s,
+        Err(e) => return tracing::warn!("event=status error={e:#}"),
+    };
+    let state = state.clone();
+    tokio::spawn(serve(socket, move |req| match req {
+        Request::Status => Reply::Status(Status {
+            listen,
+            uptime: state.started.elapsed(),
+            connections: MAX_CONNS - state.conns.available_permits(),
+            rooms: state.rooms.lock().unwrap().list(Instant::now()),
+        }),
+        Request::Reload => Reply::Reload(reload_tokens(&state).map_err(|e| format!("{e:#}"))),
+    }));
 }
 
 async fn serve(ep: quinn::Endpoint, state: Arc<State>, mut reload: impl Stream<Item = ()> + Unpin) {
@@ -106,7 +135,9 @@ async fn serve(ep: quinn::Endpoint, state: Arc<State>, mut reload: impl Stream<I
                 Some(inc) => admit(&state, inc),
                 None => break,
             },
-            Some(()) = reload.next() => reload_tokens(&state),
+            Some(()) = reload.next() => {
+                let _ = reload_tokens(&state);
+            }
             _ = gc.tick() => {
                 let now = Instant::now();
                 let n = state.rooms.lock().unwrap().expire(now);
@@ -156,10 +187,12 @@ fn admit(state: &Arc<State>, inc: Incoming) {
     });
 }
 
-fn reload_tokens(state: &State) {
+/// Returns the number of rooms closed because their token is gone.
+fn reload_tokens(state: &State) -> anyhow::Result<usize> {
+    // Locked before reading, so that an older file cannot replace a newer one.
+    let mut tokens = state.tokens.lock().unwrap();
     match TokenStore::load(&state.tokens_path) {
         Ok(new) => {
-            let mut tokens = state.tokens.lock().unwrap();
             let n = state
                 .rooms
                 .lock()
@@ -170,8 +203,12 @@ fn reload_tokens(state: &State) {
                 "event=reload tokens={} revoked_rooms={n}",
                 tokens.names().len()
             );
+            Ok(n)
         }
-        Err(e) => tracing::warn!("event=reload error={e:#}"),
+        Err(e) => {
+            tracing::warn!("event=reload error={e:#}");
+            Err(e)
+        }
     }
 }
 
@@ -437,5 +474,36 @@ async fn join(
             })
             .await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokens::{add_token, revoke_token, tempdir};
+
+    #[test]
+    fn waiting_reload_reads_the_latest_tokens() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempdir();
+        let tokens = dir.join("tokens");
+        let token = add_token(&tokens, "ali").unwrap();
+        let (_ep, state) = rt
+            .block_on(start(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                state_dir: dir,
+                tokens: tokens.clone(),
+                source_url: "x".into(),
+                status: None,
+            }))
+            .unwrap();
+        let held = state.tokens.lock().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| reload_tokens(&state).unwrap());
+            std::thread::sleep(Duration::from_millis(200));
+            revoke_token(&tokens, "ali").unwrap();
+            drop(held);
+        });
+        assert!(state.tokens.lock().unwrap().lookup(&token).is_none());
     }
 }

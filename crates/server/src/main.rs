@@ -8,8 +8,11 @@ use p2ps_server::{
     tokens::{TokenStore, add_token, revoke_token},
 };
 
+const STATUS_SOCKET: &str = "/run/p2ps/status.sock";
+
 const USAGE: &str = "usage:
-  p2ps-server run [--listen [::]:7700] [--state DIR] [--tokens FILE] [--source-url URL]
+  p2ps-server run [--listen [::]:7700] [--state DIR] [--tokens FILE] [--source-url URL] [--status SOCKET]
+  p2ps-server panel [--public HOST:PORT] [--state DIR] [--tokens FILE] [--status SOCKET] [--log FILE]
   p2ps-server token add <name> --public HOST:PORT [--state DIR] [--tokens FILE]
   p2ps-server token revoke <name> [--tokens FILE]
   p2ps-server token list [--tokens FILE]";
@@ -96,6 +99,7 @@ fn main() -> anyhow::Result<()> {
                     .flag("source-url")
                     .unwrap_or(env!("CARGO_PKG_REPOSITORY"))
                     .to_string(),
+                status: Some(args.path("status", STATUS_SOCKET)),
             };
             tracing_subscriber::fmt()
                 .with_ansi(false)
@@ -103,6 +107,20 @@ fn main() -> anyhow::Result<()> {
                 .init();
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async { p2ps_server::run(cfg, Box::pin(sighup()?)).await })?;
+        }
+        #[cfg(unix)]
+        ["panel"] => {
+            let public = args.flag("public").map(str::to_string);
+            if public.as_deref().is_some_and(|p| !valid_public(p)) {
+                bail!("--public HOST:PORT");
+            }
+            p2ps_server::panel::run(p2ps_server::panel::PanelConfig {
+                status: args.path("status", STATUS_SOCKET),
+                tokens,
+                state_dir: args.path("state", "/var/lib/p2ps"),
+                log: args.path("log", "/var/log/p2ps/p2ps.log"),
+                public,
+            })?;
         }
         ["token", "list"] => {
             for name in TokenStore::load(&tokens)?.names() {

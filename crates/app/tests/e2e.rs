@@ -50,6 +50,7 @@ pub async fn net() -> Net {
         state_dir: d,
         tokens,
         source_url: "https://example.org/src".into(),
+        status: None,
     };
     let (addr, pin, reload) = spawn_for_test(cfg).await.unwrap();
     let server = addr.to_string();

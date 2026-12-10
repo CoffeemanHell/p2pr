@@ -81,6 +81,14 @@ fn from_hex(s: &str) -> Option<[u8; 32]> {
 
 /// Holds an exclusive lock on `<path>.lock` until dropped.
 pub fn lock_file(path: &Path) -> anyhow::Result<fs::File> {
+    let f = open_lock(path)?;
+    f.lock()
+        .with_context(|| format!("{}.lock", path.display()))?;
+    Ok(f)
+}
+
+/// Opens `<path>.lock` without locking it.
+pub(crate) fn open_lock(path: &Path) -> anyhow::Result<fs::File> {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
     let lock = Path::new(&name);
@@ -88,11 +96,7 @@ pub fn lock_file(path: &Path) -> anyhow::Result<fs::File> {
     opts.write(true).create(true).truncate(false);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let f = opts
-        .open(lock)
-        .with_context(|| lock.display().to_string())?;
-    f.lock().with_context(|| lock.display().to_string())?;
-    Ok(f)
+    opts.open(lock).with_context(|| lock.display().to_string())
 }
 
 pub fn write_private(path: &Path, data: &[u8]) -> anyhow::Result<()> {
