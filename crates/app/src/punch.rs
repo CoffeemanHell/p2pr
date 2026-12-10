@@ -77,8 +77,9 @@ fn checked(key: &[u8; 32], role: Role, peer: &PeerInfo) -> Result<Vec<SocketAddr
     if !verify_peer_mac(key, role, &peer.offer.fp, &peer.offer.mac) {
         return Err(AppError::PeerAuth);
     }
-    let mut candidates = vec![peer.observed];
-    for a in filter_local(peer.offer.local_addrs.clone()) {
+    let mut candidates = Vec::new();
+    let local = filter_local(peer.offer.local_addrs.clone());
+    for a in peer.observed.iter().copied().chain(local) {
         if !candidates.contains(&a) {
             candidates.push(a);
         }

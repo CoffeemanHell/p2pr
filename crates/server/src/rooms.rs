@@ -11,12 +11,13 @@ pub const ROOM_TTL: Duration = Duration::from_secs(600);
 pub const ROOMS_PER_TOKEN: usize = 3;
 pub const MAX_ROOMS: usize = 1000;
 
-pub type Notify = mpsc::UnboundedSender<(SocketAddr, PeerOffer)>;
+pub type Notify = mpsc::UnboundedSender<(Vec<SocketAddr>, PeerOffer)>;
 
 #[derive(Clone)]
 pub struct Pairing {
     pub sender_token: String,
-    pub sender_observed: SocketAddr,
+    /// The address of the sender's session comes first.
+    pub sender_observed: Vec<SocketAddr>,
     pub sender_offer: PeerOffer,
 }
 
@@ -61,7 +62,7 @@ impl Rooms {
         room: [u8; 32],
         token: &str,
         owner: [u8; 32],
-        observed: SocketAddr,
+        observed: Vec<SocketAddr>,
         offer: PeerOffer,
         capacity: Capacity,
         notify: Notify,
@@ -107,7 +108,7 @@ impl Rooms {
         &mut self,
         room: &[u8; 32],
         group: IpAddr,
-        observed: SocketAddr,
+        observed: Vec<SocketAddr>,
         offer: PeerOffer,
         now: Instant,
     ) -> Result<Pairing, ErrorCode> {
@@ -146,7 +147,7 @@ impl Rooms {
             .filter(|r| r.alive(now))
             .map(|r| crate::status::RoomInfo {
                 token: r.pairing.sender_token.clone(),
-                ip: r.pairing.sender_observed.ip(),
+                ip: r.pairing.sender_observed[0].ip(),
                 admitted: r.admitted(),
                 receivers: r.capacity.receivers,
                 per_ip: r.capacity.per_ip,
@@ -189,8 +190,8 @@ mod tests {
         }
     }
 
-    fn addr() -> SocketAddr {
-        "203.0.113.1:5000".parse().unwrap()
+    fn addr() -> Vec<SocketAddr> {
+        vec!["203.0.113.1:5000".parse().unwrap()]
     }
 
     fn ip(n: u8) -> IpAddr {
@@ -207,7 +208,7 @@ mod tests {
         room: [u8; 32],
         cap: Capacity,
         now: Instant,
-    ) -> (u64, mpsc::UnboundedReceiver<(SocketAddr, PeerOffer)>) {
+    ) -> (u64, mpsc::UnboundedReceiver<(Vec<SocketAddr>, PeerOffer)>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let id = r
             .create(room, "ali", [1; 32], addr(), offer(), cap, tx, now)

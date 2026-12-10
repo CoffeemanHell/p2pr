@@ -8,10 +8,11 @@ use std::{
 use anyhow::{Context, bail};
 use futures_util::{Stream, StreamExt};
 use p2ps_proto::{
-    ALPN_SERVER, ClientMsg, ErrorCode, MAX_MSG, MAX_RECEIVERS, PROTO_VERSION, PeerOffer, ServerMsg,
-    canonical, filter_local, read_msg, server_config, write_msg,
+    ALPN_SERVER, ClientMsg, ErrorCode, MAX_MSG, MAX_RECEIVERS, Observed, PROTO_VERSION, PeerOffer,
+    ServerMsg, canonical, filter_local, read_msg, server_config, write_msg,
 };
 use quinn::{Connection, Incoming, RecvStream, SendStream};
+use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::info;
 
@@ -51,6 +52,7 @@ struct State {
     rooms: Mutex<Rooms>,
     limits: Mutex<Limits>,
     source_url: String,
+    proof_key: [u8; 32],
     conns: Arc<Semaphore>,
     #[cfg(unix)]
     started: Instant,
@@ -91,12 +93,17 @@ async fn start(cfg: ServerConfig) -> anyhow::Result<(quinn::Endpoint, Arc<State>
     sc.transport_config(Arc::new(t));
     let ep =
         quinn::Endpoint::server(sc, cfg.listen).with_context(|| format!("bind {}", cfg.listen))?;
+    let mut proof_key = [0; 32];
+    SystemRandom::new()
+        .fill(&mut proof_key)
+        .map_err(|_| anyhow::anyhow!("no randomness"))?;
     let state = Arc::new(State {
         tokens_path: cfg.tokens,
         tokens: Mutex::new(tokens),
         rooms: Mutex::new(Rooms::default()),
         limits: Mutex::new(Limits::default()),
         source_url: cfg.source_url,
+        proof_key,
         conns: Arc::new(Semaphore::new(MAX_CONNS)),
         #[cfg(unix)]
         started: Instant::now(),
@@ -331,14 +338,28 @@ async fn session(
         }
         guard.end();
     }
+    let addr = canonical(conn.remote_address());
     io.write(&ServerMsg::Welcome {
         source_url: state.source_url.clone(),
+        observed: Observed {
+            addr,
+            proof: *proof(state, addr).as_bytes(),
+        },
     })
     .await?;
-    let req = tokio::time::timeout(REQUEST_TIMEOUT, io.read())
-        .await
-        .context("request timeout")??;
-    let observed = canonical(conn.remote_address());
+    let mut observed = vec![addr];
+    let req = tokio::time::timeout(REQUEST_TIMEOUT, async {
+        let mut req = io.read().await?;
+        if let ClientMsg::Also(o) = req {
+            if proof(state, o.addr) == o.proof {
+                observed.push(o.addr);
+            }
+            req = io.read().await?;
+        }
+        anyhow::Ok(req)
+    })
+    .await
+    .context("request timeout")??;
     match (req, token) {
         (
             ClientMsg::Create {
@@ -360,6 +381,12 @@ async fn session(
     }
 }
 
+/// Shows that the server saw a client at `addr`, so that nobody can send peers to a third party.
+// shortcut: valid until the server restarts, add a time when addresses must not be reusable
+fn proof(state: &State, addr: SocketAddr) -> blake3::Hash {
+    blake3::keyed_hash(&state.proof_key, addr.to_string().as_bytes())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn create(
     state: &State,
@@ -368,7 +395,7 @@ async fn create(
     ip: IpAddr,
     token: &[u8; 32],
     room: [u8; 32],
-    observed: SocketAddr,
+    observed: Vec<SocketAddr>,
     mut offer: PeerOffer,
     capacity: Capacity,
 ) -> anyhow::Result<()> {
@@ -437,7 +464,7 @@ async fn join(
     io: &mut Io,
     ip: IpAddr,
     room: [u8; 32],
-    observed: SocketAddr,
+    observed: Vec<SocketAddr>,
     mut offer: PeerOffer,
 ) -> anyhow::Result<()> {
     offer.local_addrs = filter_local(offer.local_addrs);

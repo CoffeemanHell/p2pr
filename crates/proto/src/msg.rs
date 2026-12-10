@@ -14,6 +14,14 @@ pub struct PeerOffer {
     pub local_addrs: Vec<SocketAddr>,
 }
 
+/// An address the server saw a client use. The proof lets the client show it to the server again
+/// from a connection over the other IP version.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Observed {
+    pub addr: SocketAddr,
+    pub proof: [u8; 32],
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum ClientMsg {
     /// Without a token the session may only join.
@@ -32,16 +40,20 @@ pub enum ClientMsg {
         room: [u8; 32],
         offer: PeerOffer,
     },
+    /// Another address of this client; may come once, before `Create` or `Join`.
+    Also(Observed),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum ServerMsg {
     Welcome {
         source_url: String,
+        observed: Observed,
     },
     Waiting,
     Peer {
-        observed: SocketAddr,
+        /// Never empty.
+        observed: Vec<SocketAddr>,
         offer: PeerOffer,
         peer_name: String,
     },
