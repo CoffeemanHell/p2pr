@@ -5,7 +5,7 @@ fn main() -> eframe::Result {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([440.0, 250.0])
             .with_min_inner_size([360.0, 200.0])
-            .with_title("p2ps (BBRv3 deneme)"),
+            .with_title("p2ps"),
         ..Default::default()
     };
     eframe::run_native(
