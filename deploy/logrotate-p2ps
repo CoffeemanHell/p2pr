@@ -1,0 +1,8 @@
+/var/log/p2ps/p2ps.log {
+	daily
+	rotate 7
+	maxage 7
+	missingok
+	copytruncate
+	compress
+}
