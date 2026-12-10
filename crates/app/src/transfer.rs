@@ -176,7 +176,9 @@ fn read_record(dest: &Path, done: &Path) -> Option<PathBuf> {
     Some(dest.join(rel))
 }
 
-fn resume_state(dest: &Path, part: &Path, done: &Path, entry: &Entry) -> Resume {
+/// `locked` says whether the caller holds the entry's lock; without it a partial file may belong to
+/// another receive or be cleaned up, so it is not resumed.
+fn resume_state(dest: &Path, part: &Path, done: &Path, entry: &Entry, locked: bool) -> Resume {
     if let Some(fin) = read_record(dest, done) {
         let unchanged = std::fs::symlink_metadata(&fin)
             .is_ok_and(|m| m.is_file() && m.len() == entry.size)
@@ -187,7 +189,7 @@ fn resume_state(dest: &Path, part: &Path, done: &Path, entry: &Entry) -> Resume 
         }
     }
     match std::fs::symlink_metadata(part) {
-        Ok(m) if m.is_file() && m.len() <= entry.size => Resume::Offset(m.len()),
+        Ok(m) if locked && m.is_file() && m.len() <= entry.size => Resume::Offset(m.len()),
         _ => Resume::Offset(0),
     }
 }
@@ -259,6 +261,7 @@ async fn recv_inner(
             None
         });
     }
+    let locked: Vec<bool> = held.iter().map(Option::is_some).collect();
     let resume: Vec<Resume> = {
         let (dest, entries, parts, dones) = (
             dest.to_path_buf(),
@@ -270,7 +273,7 @@ async fn recv_inner(
             entries
                 .iter()
                 .enumerate()
-                .map(|(i, e)| resume_state(&dest, &parts[i], &dones[i], e))
+                .map(|(i, e)| resume_state(&dest, &parts[i], &dones[i], e, locked[i]))
                 .collect()
         })
         .await?
@@ -494,6 +497,26 @@ mod tests {
         #[cfg(windows)]
         assert!(std::fs::remove_file(&p).is_err());
         drop(held);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn partial_file_is_resumed_only_under_its_lock() {
+        let dir = std::env::temp_dir().join(format!("p2ps-resume-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (part, done) = (dir.join("k.part"), dir.join("k.done"));
+        std::fs::write(&part, b"hel").unwrap();
+        let entry = Entry {
+            path: "a".into(),
+            size: 5,
+            hash: [0; 32],
+        };
+        let offset = |locked| match resume_state(&dir, &part, &done, &entry, locked) {
+            Resume::Offset(o) => o,
+            Resume::Done(p) => panic!("{p:?}"),
+        };
+        assert_eq!(offset(true), 3);
+        assert_eq!(offset(false), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
