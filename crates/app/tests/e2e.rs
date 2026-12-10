@@ -831,6 +831,64 @@ mod transfer {
         assert_eq!(std::fs::read(dest.join("a")).unwrap(), b"hello");
     }
 
+    /// The longest manifest path the platform can create: Linux caps absolute paths at 4095 bytes,
+    /// so only Windows reaches the 4096-byte manifest limit; elsewhere the name is at its limit.
+    fn longest_path() -> String {
+        if cfg!(windows) {
+            let dirs = vec!["d".repeat(200); 20].join("/");
+            let name = "f".repeat(4096 - dirs.len() - 1);
+            format!("{dirs}/{name}")
+        } else {
+            "f".repeat(240)
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_reuses_a_suffixed_file_at_the_path_limit() {
+        let dest = tempdir();
+        let long = longest_path();
+        let taken = dest.join(&long);
+        std::fs::create_dir_all(taken.parent().unwrap()).unwrap();
+        std::fs::write(&taken, b"other").unwrap();
+        let published = dest.join(format!("{long} (1)"));
+        let entry = |path: &str, data: &[u8]| Entry {
+            path: path.into(),
+            size: data.len() as u64,
+            hash: b3(data),
+        };
+        let entries = vec![entry(&long, b"hello"), entry("b", b"world")];
+
+        let (s, r) = direct().await;
+        let sender = async {
+            let (_send, mut recv, offsets) = raw_sender(&s, entries.clone()).await;
+            assert_eq!(offsets, [0, 0]);
+            raw_stream(&s, 0, 0, b"hello").await;
+            let ack = read_big::<Ctrl>(&mut recv).await.unwrap();
+            assert!(matches!(ack, Ctrl::Ack { index: 0, ok: true }), "{ack:?}");
+            s.close(0u32.into(), b"");
+        };
+        let (res, _) = tokio::join!(recv_files(&r, &dest, |_| {}), sender);
+        assert!(res.is_err());
+        assert_eq!(std::fs::read(&published).unwrap(), b"hello");
+
+        let (s, r) = direct().await;
+        let sender = async {
+            let (_send, _recv, offsets) = raw_sender(&s, entries.clone()).await;
+            assert_eq!(offsets, [5, 0]);
+            raw_stream(&s, 0, 5, b"").await;
+            raw_stream(&s, 1, 0, b"world").await;
+            s.closed().await
+        };
+        let receiver = async {
+            let res = recv_files(&r, &dest, |_| {}).await;
+            r.close(0u32.into(), b"");
+            res
+        };
+        let (res, _) = tokio::join!(receiver, sender);
+        assert_eq!(res.unwrap(), [published, dest.join("b")]);
+        assert!(!dest.join(format!("{long} (2)")).exists());
+    }
+
     #[tokio::test]
     async fn duplicate_index_rejected_by_receiver() {
         let dest = tempdir();
