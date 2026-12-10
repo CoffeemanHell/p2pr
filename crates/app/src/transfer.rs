@@ -310,19 +310,21 @@ async fn recv_inner(
         })
         .collect();
     let dir = staging.clone();
-    let fits = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
-        let free = fs4::available_space(&dir).with_context(|| dir.display().to_string())?;
-        Ok(space_needed(&pending, true) <= free
-            || space_needed(&pending, false) <= free && links_work(&dir))
+    let free = tokio::task::spawn_blocking(move || {
+        fs4::available_space(&dir).with_context(|| dir.display().to_string())
     })
     .await??;
+    let fits = space_needed(&pending, true) <= free
+        || space_needed(&pending, false) <= free
+            && can_link(dest).await.map_err(|e| fail(conn, &e))?;
     if !fits {
         return Err(fail(conn, NO_SPACE));
     }
     write_big(&mut ctl_tx, &Ctrl::Offsets(offsets.clone())).await?;
     progress(Progress { done, total });
-    let mut finals: Vec<Option<PathBuf>> = vec![None; entries.len()];
-    for _ in 0..entries.len() {
+    let mut finals = Vec::with_capacity(entries.len());
+    // The space check assumes manifest order.
+    for expected in 0..entries.len() {
         let mut s = conn.accept_uni().await?;
         let mut head = [0u8; HEADER];
         s.read_exact(&mut head)
@@ -330,7 +332,7 @@ async fn recv_inner(
             .map_err(|_| fail(conn, BAD_DATA))?;
         let index = u32::from_be_bytes(head[..4].try_into().expect("4 bytes")) as usize;
         let offset = u64::from_be_bytes(head[4..].try_into().expect("8 bytes"));
-        if index >= entries.len() || finals[index].is_some() || offset != offsets[index] {
+        if index != expected || offset != offsets[index] {
             return Err(fail(conn, BAD_DATA));
         }
         let entry = &entries[index];
@@ -338,7 +340,7 @@ async fn recv_inner(
             if s.read_chunk(1, true).await?.is_some() {
                 return Err(fail(conn, BAD_DATA));
             }
-            finals[index] = Some(fin.clone());
+            finals.push(fin.clone());
             ack(&mut ctl_tx, index, true).await?;
             continue;
         }
@@ -406,14 +408,14 @@ async fn recv_inner(
         .await?
         .map_err(|e| fail(conn, &format!("{e:#}")))?;
         ack(&mut ctl_tx, index, true).await?;
-        finals[index] = Some(fin);
+        finals.push(fin);
     }
     let _ = ctl_tx.finish();
     for d in &dones {
         let _ = tokio::fs::remove_file(d).await;
     }
     let _ = tokio::fs::remove_dir(&staging).await;
-    Ok(finals.into_iter().flatten().collect())
+    Ok(finals)
 }
 
 struct EntryLock {
@@ -430,6 +432,15 @@ impl Drop for EntryLock {
         let _ = std::fs::remove_file(&self.path);
         drop(self.file.take());
     }
+}
+
+/// Whether files staged under `dest` can be published by hard link.
+async fn can_link(dest: &Path) -> Result<bool, String> {
+    let _lock = lock_staged(dest, "probe").await?;
+    let staging = dest.join(STAGING_DIR);
+    tokio::task::spawn_blocking(move || links_work(&staging))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Locks an entry of `dest`. Another client's cleanup may remove the empty staging directory or
@@ -569,6 +580,9 @@ mod tests {
         for _ in 0..2000 {
             if let Err(e) = lock_staged(&dest, "k").await {
                 failed.push(e);
+            }
+            if can_link(&dest).await != Ok(true) {
+                failed.push("probe".into());
             }
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);

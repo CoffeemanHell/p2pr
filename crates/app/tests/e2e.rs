@@ -916,6 +916,32 @@ mod transfer {
     }
 
     #[tokio::test]
+    async fn files_out_of_manifest_order_are_rejected() {
+        let dest = tempdir();
+        let (s, r) = direct().await;
+        let entry = |path: &str, data: &[u8]| Entry {
+            path: path.into(),
+            size: data.len() as u64,
+            hash: b3(data),
+        };
+        let entries = vec![entry("a", b"abc"), entry("b", b"def")];
+        let sender = async {
+            let (_send, _recv, _o) = raw_sender(&s, entries).await;
+            raw_stream(&s, 1, 0, b"def").await;
+            raw_stream(&s, 0, 0, b"abc").await;
+            let _ = s.closed().await;
+        };
+        let receiver = async {
+            let res = recv_files(&r, &dest, |_| {}).await;
+            r.close(0u32.into(), b"");
+            res
+        };
+        let (res, _) = tokio::join!(receiver, sender);
+        assert_eq!(res.unwrap_err().to_string(), "Göndericiden geçersiz veri.");
+        assert!(!dest.join("b").exists());
+    }
+
+    #[tokio::test]
     async fn duplicate_index_rejected_by_receiver() {
         let dest = tempdir();
         let (s, r) = direct().await;

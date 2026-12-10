@@ -214,17 +214,19 @@ fn links_unavailable(e: &std::io::Error) -> bool {
     matches!(e.kind(), CrossesDevices | Unsupported) || e.raw_os_error() == Some(1)
 }
 
-/// Whether `publish` can link files out of `dir` instead of copying them.
+/// Whether `publish` can link files out of the staging directory `dir` instead of copying them.
+/// The caller holds the lock of the entry `probe`.
 pub fn links_work(dir: &Path) -> bool {
     // Names that `clear_staging` removes if the process dies here.
     let (a, b) = (dir.join("probe.part"), dir.join("probe.done"));
+    let _ = std::fs::remove_file(&b);
     let r = create_fresh(&a).and_then(|f| {
         drop(f);
         std::fs::hard_link(&a, &b)
     });
     let _ = std::fs::remove_file(&a);
     let _ = std::fs::remove_file(&b);
-    !r.is_err_and(|e| links_unavailable(&e))
+    r.is_ok()
 }
 
 /// Copies `src` into `dst`, which must not exist yet; the file written is the one created here.
