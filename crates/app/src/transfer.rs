@@ -301,25 +301,7 @@ async fn recv_inner(
         })
         .collect();
     let mut done: u64 = offsets.iter().sum();
-    let pending: Vec<(u64, u64)> = resume
-        .iter()
-        .zip(&entries)
-        .filter_map(|(r, e)| match r {
-            Resume::Offset(o) => Some((e.size, *o)),
-            Resume::Done(_) => None,
-        })
-        .collect();
-    let dir = staging.clone();
-    let free = tokio::task::spawn_blocking(move || {
-        fs4::available_space(&dir).with_context(|| dir.display().to_string())
-    })
-    .await??;
-    let fits = space_needed(&pending, true) <= free
-        || space_needed(&pending, false) <= free
-            && can_link(dest).await.map_err(|e| fail(conn, &e))?;
-    if !fits {
-        return Err(fail(conn, NO_SPACE));
-    }
+    check_space(conn, dest, &resume, &entries).await?;
     write_big(&mut ctl_tx, &Ctrl::Offsets(offsets.clone())).await?;
     progress(Progress { done, total });
     let mut finals = Vec::with_capacity(entries.len());
@@ -351,28 +333,11 @@ async fn recv_inner(
                 .await
                 .map_err(|e| fail(conn, &e))?,
         };
-        let mut f = if offset == 0 {
-            tokio::fs::File::from_std(create_fresh(part)?)
-        } else {
-            let mut f = tokio::fs::OpenOptions::new().write(true).open(part).await?;
-            f.seek(SeekFrom::Start(offset)).await?;
-            f
-        };
-        let mut left = entry.size - offset;
-        while let Some(chunk) = s.read_chunk(CHUNK, true).await? {
-            if chunk.bytes.len() as u64 > left {
-                return Err(fail(conn, BAD_DATA));
-            }
-            f.write_all(&chunk.bytes).await?;
-            left -= chunk.bytes.len() as u64;
-            done += chunk.bytes.len() as u64;
+        receive_part(conn, &mut s, part, offset, entry.size, |n| {
+            done += n;
             progress(Progress { done, total });
-        }
-        f.flush().await?;
-        drop(f);
-        if left > 0 {
-            return Err(fail(conn, BAD_DATA));
-        }
+        })
+        .await?;
         let p = part.clone();
         let (hash, _) =
             tokio::task::spawn_blocking(move || hash_file(&p, &AtomicBool::new(false), |_| {}))
@@ -416,6 +381,67 @@ async fn recv_inner(
     }
     let _ = tokio::fs::remove_dir(&staging).await;
     Ok(finals)
+}
+
+async fn check_space(
+    conn: &quinn::Connection,
+    dest: &Path,
+    resume: &[Resume],
+    entries: &[Entry],
+) -> anyhow::Result<()> {
+    let pending: Vec<(u64, u64)> = resume
+        .iter()
+        .zip(entries)
+        .filter_map(|(r, e)| match r {
+            Resume::Offset(o) => Some((e.size, *o)),
+            Resume::Done(_) => None,
+        })
+        .collect();
+    let dir = dest.join(STAGING_DIR);
+    let free = tokio::task::spawn_blocking(move || {
+        fs4::available_space(&dir).with_context(|| dir.display().to_string())
+    })
+    .await??;
+    let fits = space_needed(&pending, true) <= free
+        || space_needed(&pending, false) <= free
+            && can_link(dest).await.map_err(|e| fail(conn, &e))?;
+    if !fits {
+        return Err(fail(conn, NO_SPACE));
+    }
+    Ok(())
+}
+
+/// Writes the rest of a `size`-byte file from `s` into `part`, starting at `offset`.
+async fn receive_part(
+    conn: &quinn::Connection,
+    s: &mut quinn::RecvStream,
+    part: &Path,
+    offset: u64,
+    size: u64,
+    mut received: impl FnMut(u64),
+) -> anyhow::Result<()> {
+    let mut f = if offset == 0 {
+        tokio::fs::File::from_std(create_fresh(part)?)
+    } else {
+        let mut f = tokio::fs::OpenOptions::new().write(true).open(part).await?;
+        f.seek(SeekFrom::Start(offset)).await?;
+        f
+    };
+    let mut left = size - offset;
+    while let Some(chunk) = s.read_chunk(CHUNK, true).await? {
+        if chunk.bytes.len() as u64 > left {
+            return Err(fail(conn, BAD_DATA));
+        }
+        f.write_all(&chunk.bytes).await?;
+        left -= chunk.bytes.len() as u64;
+        received(chunk.bytes.len() as u64);
+    }
+    f.flush().await?;
+    drop(f);
+    if left > 0 {
+        return Err(fail(conn, BAD_DATA));
+    }
+    Ok(())
 }
 
 struct EntryLock {

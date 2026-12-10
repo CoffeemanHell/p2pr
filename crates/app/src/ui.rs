@@ -683,41 +683,32 @@ fn peer_row(ui: &mut egui::Ui, label: &str, p: &Peer) {
     }
 }
 
-fn job_view(ui: &mut egui::Ui, job: &Job) -> Action {
-    let sending = job.role == Role::Send;
-    if let Some(code) = job.code.as_ref().filter(|_| !job.finished()) {
-        section(ui, "Oda kodu");
-        ui.horizontal(|ui| {
-            let w = ui.available_width() - 90.0;
-            egui::Frame::new()
-                .fill(FIELD)
-                .stroke(Stroke::new(1.0, BORDER))
-                .corner_radius(RADIUS)
-                .inner_margin(Margin::symmetric(8, 5))
-                .show(ui, |ui| {
-                    ui.set_width(w);
-                    ui.add(
-                        egui::Label::new(RichText::new(code).monospace().color(TEXT)).truncate(),
-                    );
-                });
-            if button(ui, "Kopyala").clicked() {
-                ui.ctx().copy_text(code.clone());
-            }
-        });
-        let joined = job.peers.len();
-        if job.waiting && joined < job.receivers as usize {
-            status(ui, &format!("Alıcı bekleniyor… {joined}/{}", job.receivers));
+fn room_code(ui: &mut egui::Ui, job: &Job, code: &str) {
+    section(ui, "Oda kodu");
+    ui.horizontal(|ui| {
+        let w = ui.available_width() - 90.0;
+        egui::Frame::new()
+            .fill(FIELD)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(RADIUS)
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.set_width(w);
+                ui.add(egui::Label::new(RichText::new(code).monospace().color(TEXT)).truncate());
+            });
+        if button(ui, "Kopyala").clicked() {
+            ui.ctx().copy_text(code.to_string());
         }
-        divider(ui);
+    });
+    let joined = job.peers.len();
+    if job.waiting && joined < job.receivers as usize {
+        status(ui, &format!("Alıcı bekleniyor… {joined}/{}", job.receivers));
     }
-    for (i, p) in job.peers.iter().enumerate() {
-        let label = if sending {
-            format!("Alıcı {}", i + 1)
-        } else {
-            "Gönderen".to_string()
-        };
-        peer_row(ui, &label, p);
-    }
+    divider(ui);
+}
+
+fn job_status(ui: &mut egui::Ui, job: &Job) {
+    let sending = job.role == Role::Send;
     if let Some(f) = &job.failed {
         colored(ui, f, DANGER);
     } else if let Some(paths) = &job.done {
@@ -751,6 +742,22 @@ fn job_view(ui: &mut egui::Ui, job: &Job) -> Action {
             None => status(ui, "Sunucuya bağlanılıyor…"),
         }
     }
+}
+
+fn job_view(ui: &mut egui::Ui, job: &Job) -> Action {
+    let sending = job.role == Role::Send;
+    if let Some(code) = job.code.as_ref().filter(|_| !job.finished()) {
+        room_code(ui, job, code);
+    }
+    for (i, p) in job.peers.iter().enumerate() {
+        let label = if sending {
+            format!("Alıcı {}", i + 1)
+        } else {
+            "Gönderen".to_string()
+        };
+        peer_row(ui, &label, p);
+    }
+    job_status(ui, job);
     divider(ui);
     if job.finished() {
         if primary(ui, "Ana ekran").clicked() {
