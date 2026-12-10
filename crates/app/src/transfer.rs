@@ -410,17 +410,21 @@ impl Drop for EntryLock {
 /// Locks an entry of `dest`. Another client's cleanup may remove the empty staging directory or
 /// hold the new lock for a moment, so every failure is retried briefly.
 async fn lock_staged(dest: &Path, key: &str) -> Result<EntryLock, String> {
-    let lock = || {
-        let staging = staging_dir(dest).map_err(|e| format!("{e:#}"))?;
-        lock_entry(&staging.join(format!("{key}.lock")))
-    };
-    for _ in 0..9 {
-        if let Ok(l) = lock() {
-            return Ok(l);
+    let mut tries = 0;
+    loop {
+        let (dest, name) = (dest.to_path_buf(), format!("{key}.lock"));
+        let r = tokio::task::spawn_blocking(move || {
+            let staging = staging_dir(&dest).map_err(|e| format!("{e:#}"))?;
+            lock_entry(&staging.join(name))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        tries += 1;
+        if r.is_ok() || tries == 10 {
+            return r;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    lock()
 }
 
 fn lock_entry(path: &Path) -> Result<EntryLock, String> {
