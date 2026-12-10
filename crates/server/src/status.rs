@@ -1,5 +1,6 @@
 //! Local control socket: reports the live state and reloads the tokens.
 use std::{
+    fs::File,
     net::{IpAddr, SocketAddr},
     os::unix::fs::{FileTypeExt, PermissionsExt},
     path::Path,
@@ -10,6 +11,8 @@ use anyhow::{Context, bail};
 use p2ps_proto::{MAX_MSG, read_big, read_msg, write_big, write_msg};
 use serde::{Deserialize, Serialize};
 use tokio::net::{UnixListener, UnixStream};
+
+use crate::tokens::open_lock;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -44,7 +47,16 @@ pub struct RoomInfo {
     pub age: Duration,
 }
 
-pub(crate) fn bind(path: &Path) -> anyhow::Result<UnixListener> {
+pub(crate) struct Socket {
+    listener: UnixListener,
+    /// Held while the socket is in use; without a holder the socket file is stale.
+    _lock: File,
+}
+
+pub(crate) fn bind(path: &Path) -> anyhow::Result<Socket> {
+    let lock = open_lock(path)?;
+    lock.try_lock()
+        .with_context(|| format!("{} is in use", path.display()))?;
     let inner = || {
         if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
             std::fs::remove_file(path)?;
@@ -53,13 +65,16 @@ pub(crate) fn bind(path: &Path) -> anyhow::Result<UnixListener> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         Ok::<_, std::io::Error>(l)
     };
-    inner().with_context(|| path.display().to_string())
+    Ok(Socket {
+        listener: inner().with_context(|| path.display().to_string())?,
+        _lock: lock,
+    })
 }
 
 /// Answers one request at a time.
-pub(crate) async fn serve(listener: UnixListener, answer: impl Fn(Request) -> Reply) {
+pub(crate) async fn serve(socket: Socket, answer: impl Fn(Request) -> Reply) {
     loop {
-        let Ok((mut s, _)) = listener.accept().await else {
+        let Ok((mut s, _)) = socket.listener.accept().await else {
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         };
@@ -92,5 +107,22 @@ pub async fn reload(path: &Path) -> anyhow::Result<usize> {
     match ask(path, Request::Reload).await? {
         Reply::Reload(r) => r.map_err(anyhow::Error::msg),
         r => bail!("unexpected reply: {r:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokens::tempdir;
+
+    #[tokio::test]
+    async fn only_a_stale_socket_is_replaced() {
+        let path = tempdir().join("s.sock");
+        let first = bind(&path).unwrap();
+        assert!(bind(&path).is_err());
+        assert!(UnixStream::connect(&path).await.is_ok());
+        drop(first);
+        assert!(path.exists());
+        bind(&path).unwrap();
     }
 }

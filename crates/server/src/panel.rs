@@ -150,7 +150,7 @@ fn reload(rt: &tokio::runtime::Runtime, cfg: &PanelConfig) -> String {
     match rt.block_on(status::reload(&cfg.status)) {
         Ok(0) => "Sunucu davetleri yeniledi.".into(),
         Ok(n) => format!("Sunucu davetleri yeniledi, {n} oda kapandı."),
-        Err(e) => format!("Sunucu davetleri yenileyemedi: {e:#}"),
+        Err(e) => format!("Sunucuda geçerli değil, systemctl reload p2ps çalıştır: {e:#}"),
     }
 }
 
@@ -291,6 +291,8 @@ struct Counts {
 struct Log {
     path: PathBuf,
     pos: u64,
+    /// The first line; its timestamp tells whether the file was truncated and written again.
+    first: Vec<u8>,
     day: String,
     today: Counts,
     events: VecDeque<String>,
@@ -302,6 +304,7 @@ impl Log {
         Self {
             path,
             pos: 0,
+            first: Vec::new(),
             day: String::new(),
             today: Counts::default(),
             events: VecDeque::new(),
@@ -324,14 +327,14 @@ impl Log {
             self.day = day.to_string();
             self.today = Counts::default();
         }
-        let mut f = std::fs::File::open(&self.path)?;
-        // Log rotation truncates the file.
-        if f.metadata()?.len() < self.pos {
-            self.pos = 0;
-        }
-        f.seek(SeekFrom::Start(self.pos))?;
-        let mut r = BufReader::new(f);
+        let mut r = BufReader::new(std::fs::File::open(&self.path)?);
         let mut line = Vec::new();
+        r.read_until(b'\n', &mut line)?;
+        if line != self.first {
+            self.pos = 0;
+            self.first.clone_from(&line);
+        }
+        r.seek(SeekFrom::Start(self.pos))?;
         loop {
             line.clear();
             let n = r.read_until(b'\n', &mut line)?;
@@ -637,6 +640,28 @@ mod tests {
         assert_eq!(log.today.created, 1);
         log.read("2026-12-11").unwrap();
         assert_eq!(log.today, Counts::default());
+    }
+
+    #[test]
+    fn truncated_log_is_read_again_at_any_length() {
+        let p = tempdir().join("log");
+        let line = |sec: u8, rest: &str| format!("2026-12-10T14:02:{sec:02}Z  INFO event={rest}\n");
+        let old = line(1, "expire count=1");
+        std::fs::write(&p, &old).unwrap();
+        let mut log = Log::new(p.clone());
+        log.read("2026-12-10").unwrap();
+        log.read("2026-12-10").unwrap();
+        assert_eq!(log.events.len(), 1);
+
+        let new = line(2, "expire count=2");
+        assert_eq!(new.len(), old.len());
+        std::fs::write(&p, &new).unwrap();
+        log.read("2026-12-10").unwrap();
+        assert_eq!(log.events.len(), 2);
+
+        std::fs::write(&p, line(3, "expire count=3") + &line(4, "expire count=4")).unwrap();
+        log.read("2026-12-10").unwrap();
+        assert_eq!(log.events.len(), 4);
     }
 
     #[test]

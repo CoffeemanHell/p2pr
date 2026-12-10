@@ -28,6 +28,17 @@ The server listens on UDP 7700, which must be open in the firewall. `deploy/nfta
 
 `run` options: `--listen [::]:7700`, `--state /var/lib/p2ps`, `--tokens /etc/p2ps/tokens`, `--source-url URL`, `--status /run/p2ps/status.sock`.
 
+### Upgrade
+
+Install the new binary and unit file, then restart. Reloading does not apply changes to either, and restarting closes the rooms that still wait for receivers.
+
+```sh
+sudo install -m 0755 target/release/p2ps-server /usr/local/bin/
+sudo install -m 0644 deploy/p2ps.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl restart p2ps
+```
+
 ## Token commands
 
 ```sh

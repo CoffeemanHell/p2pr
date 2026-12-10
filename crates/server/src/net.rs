@@ -111,12 +111,12 @@ fn start(cfg: ServerConfig) -> anyhow::Result<(quinn::Endpoint, Arc<State>)> {
 #[cfg(unix)]
 fn open_status(path: &std::path::Path, listen: SocketAddr, state: &Arc<State>) {
     use crate::status::{Reply, Request, Status, bind, serve};
-    let listener = match bind(path) {
-        Ok(l) => l,
+    let socket = match bind(path) {
+        Ok(s) => s,
         Err(e) => return tracing::warn!("event=status error={e:#}"),
     };
     let state = state.clone();
-    tokio::spawn(serve(listener, move |req| match req {
+    tokio::spawn(serve(socket, move |req| match req {
         Request::Status => Reply::Status(Status {
             listen,
             uptime: state.started.elapsed(),
@@ -189,9 +189,10 @@ fn admit(state: &Arc<State>, inc: Incoming) {
 
 /// Returns the number of rooms closed because their token is gone.
 fn reload_tokens(state: &State) -> anyhow::Result<usize> {
+    // Locked before reading, so that an older file cannot replace a newer one.
+    let mut tokens = state.tokens.lock().unwrap();
     match TokenStore::load(&state.tokens_path) {
         Ok(new) => {
-            let mut tokens = state.tokens.lock().unwrap();
             let n = state
                 .rooms
                 .lock()
@@ -473,5 +474,34 @@ async fn join(
             })
             .await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokens::{add_token, revoke_token, tempdir};
+
+    #[tokio::test]
+    async fn waiting_reload_reads_the_latest_tokens() {
+        let dir = tempdir();
+        let tokens = dir.join("tokens");
+        let token = add_token(&tokens, "ali").unwrap();
+        let (_ep, state) = start(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            state_dir: dir,
+            tokens: tokens.clone(),
+            source_url: "x".into(),
+            status: None,
+        })
+        .unwrap();
+        let held = state.tokens.lock().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| reload_tokens(&state).unwrap());
+            std::thread::sleep(Duration::from_millis(200));
+            revoke_token(&tokens, "ali").unwrap();
+            drop(held);
+        });
+        assert!(state.tokens.lock().unwrap().lookup(&token).is_none());
     }
 }
