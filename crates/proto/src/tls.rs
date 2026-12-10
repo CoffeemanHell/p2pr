@@ -274,6 +274,7 @@ pub fn peer_transport() -> quinn::TransportConfig {
     // Unacknowledged data is buffered per connection, and a sender may serve several receivers.
     const SEND_WINDOW: u64 = 16 << 20;
     let mut t = quinn::TransportConfig::default();
+    t.congestion_controller_factory(std::sync::Arc::new(quinn::congestion::Bbr3Config::default()));
     t.receive_window(WINDOW.into())
         .stream_receive_window(STREAM_WINDOW.into())
         .send_window(SEND_WINDOW)
@@ -328,7 +329,7 @@ mod tests {
         let addr = server.local_addr().unwrap();
         let mut cc = client_config(server_fp, ALPN_PEER, Some(client_id)).unwrap();
         cc.transport_config(Arc::new(peer_transport()));
-        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
         client.set_default_client_config(cc);
         let accept = async {
             let inc = server
@@ -408,7 +409,7 @@ mod tests {
         )
         .unwrap();
         let addr = server.local_addr().unwrap();
-        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
         client.set_default_client_config(client_config(s.fp, ALPN_PEER, None).unwrap());
         let srv = tokio::spawn(async move { server.accept().await.unwrap().await.map(|_| ()) });
         client.connect(addr, "p2ps").unwrap().await.unwrap();

@@ -338,7 +338,15 @@ mod tests {
         };
         let recv = async {
             let (c, _ctl) = reach_sender(&r_ep, &r_id, &key, &s_peer).await?;
-            assert!(c.remote_address().ip().to_canonical().is_ipv6());
+            assert!(
+                c.path(quinn::PathId::ZERO)
+                    .unwrap()
+                    .remote_address()
+                    .unwrap()
+                    .ip()
+                    .to_canonical()
+                    .is_ipv6()
+            );
             c.close(0u32.into(), b"");
             Ok::<_, AppError>(())
         };
