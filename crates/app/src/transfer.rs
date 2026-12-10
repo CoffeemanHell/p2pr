@@ -255,7 +255,11 @@ async fn recv_inner(
     let mut held: Vec<Option<EntryLock>> = Vec::with_capacity(entries.len());
     for (i, part) in parts.iter().enumerate() {
         held.push(if std::fs::symlink_metadata(part).is_ok() {
-            Some(lock_staged(dest, &keys[i]).map_err(|e| fail(conn, &e))?)
+            Some(
+                lock_staged(dest, &keys[i])
+                    .await
+                    .map_err(|e| fail(conn, &e))?,
+            )
         } else {
             None
         });
@@ -316,7 +320,9 @@ async fn recv_inner(
         let part = &parts[index];
         let _lock = match held[index].take() {
             Some(l) => l,
-            None => lock_staged(dest, &keys[index]).map_err(|e| fail(conn, &e))?,
+            None => lock_staged(dest, &keys[index])
+                .await
+                .map_err(|e| fail(conn, &e))?,
         };
         let mut f = if offset == 0 {
             tokio::fs::File::from_std(create_fresh(part)?)
@@ -401,18 +407,20 @@ impl Drop for EntryLock {
     }
 }
 
-/// Locks an entry of `dest`, recreating the staging directory: another client removes it whenever it
-/// is empty. Once the lock file exists the directory stays.
-fn lock_staged(dest: &Path, key: &str) -> Result<EntryLock, String> {
-    let mut tries = 0;
-    loop {
+/// Locks an entry of `dest`. Another client's cleanup may remove the empty staging directory or
+/// hold the new lock for a moment, so every failure is retried briefly.
+async fn lock_staged(dest: &Path, key: &str) -> Result<EntryLock, String> {
+    let lock = || {
         let staging = staging_dir(dest).map_err(|e| format!("{e:#}"))?;
-        tries += 1;
-        match lock_entry(&staging.join(format!("{key}.lock"))) {
-            Err(_) if tries < 10 && !staging.exists() => {}
-            r => return r,
+        lock_entry(&staging.join(format!("{key}.lock")))
+    };
+    for _ in 0..9 {
+        if let Ok(l) = lock() {
+            return Ok(l);
         }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    lock()
 }
 
 fn lock_entry(path: &Path) -> Result<EntryLock, String> {
@@ -511,6 +519,36 @@ mod tests {
         assert!(std::fs::remove_file(&p).is_err());
         drop(held);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn locking_survives_concurrent_cleanup() {
+        let dest = std::env::temp_dir().join(format!("p2ps-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dest).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let cleaner = {
+            let (dest, stop) = (dest.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    clear_staging(&dest);
+                    let _ = staging_dir(&dest);
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            })
+        };
+        let mut failed = Vec::new();
+        for _ in 0..2000 {
+            if let Err(e) = lock_staged(&dest, "k").await {
+                failed.push(e);
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        cleaner.join().unwrap();
+        let held = lock_staged(&dest, "k").await.unwrap();
+        assert_eq!(lock_staged(&dest, "k").await.err().as_deref(), Some(BUSY));
+        drop(held);
+        std::fs::remove_dir_all(&dest).unwrap();
+        assert!(failed.is_empty(), "{}: {:?}", failed.len(), failed.first());
     }
 
     #[test]
