@@ -11,7 +11,10 @@ use std::{
 use anyhow::{Context, bail};
 use p2ps_proto::{MAX_MSG, read_big, read_msg, write_big, write_msg};
 use serde::{Deserialize, Serialize};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::{
+    fs,
+    net::{UnixListener, UnixStream},
+};
 
 use crate::tokens::open_lock;
 
@@ -60,17 +63,20 @@ pub(crate) async fn bind(path: &Path) -> anyhow::Result<Socket> {
     lock.try_lock()
         .with_context(|| format!("{} is in use", path.display()))?;
     let inner = async {
-        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+        if fs::symlink_metadata(path)
+            .await
+            .is_ok_and(|m| m.file_type().is_socket())
+        {
             // Another program may listen here without our lock.
             match UnixStream::connect(path).await {
                 Ok(_) => return Err(ErrorKind::AddrInUse.into()),
-                Err(e) if e.kind() == ErrorKind::ConnectionRefused => std::fs::remove_file(path)?,
+                Err(e) if e.kind() == ErrorKind::ConnectionRefused => fs::remove_file(path).await?,
                 Err(e) => return Err(e),
             }
         }
         let l = UnixListener::bind(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        Ok::<_, std::io::Error>((l, std::fs::metadata(path)?.uid()))
+        fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
+        Ok::<_, std::io::Error>((l, fs::metadata(path).await?.uid()))
     };
     let (listener, owner) = inner.await.with_context(|| path.display().to_string())?;
     Ok(Socket {
