@@ -115,12 +115,10 @@ fn offer(fp: u8, local: Vec<SocketAddr>) -> PeerOffer {
 async fn pair_happy_path() {
     let env = setup().await;
     let (mut s, w) = Client::hello(&env, env.send_token).await;
-    assert_eq!(
+    assert!(matches!(
         w,
-        ServerMsg::Welcome {
-            source_url: "https://example.org/src".into()
-        }
-    );
+        ServerMsg::Welcome { source_url, .. } if source_url == "https://example.org/src"
+    ));
     s.send(&create([7; 32], offer(1, vec![]), 1, 1)).await;
     assert_eq!(s.recv().await.unwrap(), ServerMsg::Waiting);
     let (mut r, _) = Client::hello(&env, ANON).await;
@@ -138,7 +136,7 @@ async fn pair_happy_path() {
         panic!()
     };
     assert_eq!((o.fp, peer_name.as_str()), ([1; 32], "ali"));
-    assert!(observed.ip().is_loopback());
+    assert!(matches!(&observed[..], [a] if a.ip().is_loopback()));
     let ServerMsg::Peer {
         offer: o,
         peer_name,
@@ -149,6 +147,34 @@ async fn pair_happy_path() {
     };
     assert_eq!((o.fp, peer_name.as_str()), ([2; 32], ""));
     assert_eq!(s.recv().await.unwrap(), ServerMsg::Closed);
+}
+
+#[tokio::test]
+async fn second_address_needs_the_servers_proof() {
+    let env = setup().await;
+    let (_probe, w) = Client::hello(&env, ANON).await;
+    let ServerMsg::Welcome { observed: seen, .. } = w else {
+        panic!()
+    };
+    let mut forged = seen.clone();
+    forged.addr = "203.0.113.9:443".parse().unwrap();
+    for (n, also, known) in [(1, seen.clone(), true), (2, forged, false)] {
+        let (mut s, _) = Client::hello(&env, env.send_token).await;
+        s.send(&ClientMsg::Also(also)).await;
+        s.send(&create([n; 32], offer(1, vec![]), 1, 1)).await;
+        assert_eq!(s.recv().await.unwrap(), ServerMsg::Waiting);
+        let (mut r, _) = Client::hello(&env, ANON).await;
+        r.send(&ClientMsg::Join {
+            room: [n; 32],
+            offer: offer(2, vec![]),
+        })
+        .await;
+        let ServerMsg::Peer { observed, .. } = r.recv().await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(observed.len(), if known { 2 } else { 1 });
+        assert_eq!(observed.contains(&seen.addr), known);
+    }
 }
 
 #[tokio::test]

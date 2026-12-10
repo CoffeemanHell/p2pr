@@ -8,10 +8,11 @@ use std::{
 use anyhow::{Context, bail};
 use futures_util::{Stream, StreamExt};
 use p2ps_proto::{
-    ALPN_SERVER, ClientMsg, ErrorCode, MAX_MSG, MAX_RECEIVERS, PROTO_VERSION, PeerOffer, ServerMsg,
-    canonical, filter_local, read_msg, server_config, write_msg,
+    ALPN_SERVER, ClientMsg, ErrorCode, MAX_MSG, MAX_RECEIVERS, Observed, PROTO_VERSION, PeerOffer,
+    ServerMsg, canonical, filter_local, read_msg, server_config, write_msg,
 };
 use quinn::{Connection, Incoming, RecvStream, SendStream};
+use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::info;
 
@@ -25,6 +26,8 @@ use crate::{
 const MAX_CONNS: usize = 500;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// An address proof is valid for one to two of these.
+const PROOF_SLOT: Duration = Duration::from_secs(30);
 const BYTE_BUDGET: usize = 16 * 1024;
 const GC_EVERY: Duration = Duration::from_secs(30);
 
@@ -51,9 +54,15 @@ struct State {
     rooms: Mutex<Rooms>,
     limits: Mutex<Limits>,
     source_url: String,
+    proof_key: [u8; 32],
     conns: Arc<Semaphore>,
-    #[cfg(unix)]
     started: Instant,
+}
+
+impl State {
+    fn proof_slot(&self) -> u64 {
+        self.started.elapsed().as_secs() / PROOF_SLOT.as_secs()
+    }
 }
 
 pub async fn run(cfg: ServerConfig, reload: impl Stream<Item = ()> + Unpin) -> anyhow::Result<()> {
@@ -91,14 +100,18 @@ async fn start(cfg: ServerConfig) -> anyhow::Result<(quinn::Endpoint, Arc<State>
     sc.transport_config(Arc::new(t));
     let ep =
         quinn::Endpoint::server(sc, cfg.listen).with_context(|| format!("bind {}", cfg.listen))?;
+    let mut proof_key = [0; 32];
+    SystemRandom::new()
+        .fill(&mut proof_key)
+        .map_err(|_| anyhow::anyhow!("no randomness"))?;
     let state = Arc::new(State {
         tokens_path: cfg.tokens,
         tokens: Mutex::new(tokens),
         rooms: Mutex::new(Rooms::default()),
         limits: Mutex::new(Limits::default()),
         source_url: cfg.source_url,
+        proof_key,
         conns: Arc::new(Semaphore::new(MAX_CONNS)),
-        #[cfg(unix)]
         started: Instant::now(),
     });
     #[cfg(unix)]
@@ -331,14 +344,28 @@ async fn session(
         }
         guard.end();
     }
+    let addr = canonical(conn.remote_address());
     io.write(&ServerMsg::Welcome {
         source_url: state.source_url.clone(),
+        observed: Observed {
+            addr,
+            proof: *proof(&state.proof_key, addr, state.proof_slot()).as_bytes(),
+        },
     })
     .await?;
-    let req = tokio::time::timeout(REQUEST_TIMEOUT, io.read())
-        .await
-        .context("request timeout")??;
-    let observed = canonical(conn.remote_address());
+    let mut observed = vec![addr];
+    let req = tokio::time::timeout(REQUEST_TIMEOUT, async {
+        let mut req = io.read().await?;
+        if let ClientMsg::Also(o) = req {
+            if proven(&state.proof_key, &o, state.proof_slot()) {
+                observed.push(o.addr);
+            }
+            req = io.read().await?;
+        }
+        anyhow::Ok(req)
+    })
+    .await
+    .context("request timeout")??;
     match (req, token) {
         (
             ClientMsg::Create {
@@ -360,6 +387,18 @@ async fn session(
     }
 }
 
+/// Shows that the server saw a client at `addr`, so that nobody can send peers to a third party.
+fn proof(key: &[u8; 32], addr: SocketAddr, slot: u64) -> blake3::Hash {
+    blake3::keyed_hash(key, format!("{slot} {addr}").as_bytes())
+}
+
+/// Accepts proofs of the current and the previous slot, as `addr` may belong to someone else later.
+fn proven(key: &[u8; 32], o: &Observed, slot: u64) -> bool {
+    [slot, slot.saturating_sub(1)]
+        .iter()
+        .any(|s| proof(key, o.addr, *s) == o.proof)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn create(
     state: &State,
@@ -368,7 +407,7 @@ async fn create(
     ip: IpAddr,
     token: &[u8; 32],
     room: [u8; 32],
-    observed: SocketAddr,
+    observed: Vec<SocketAddr>,
     mut offer: PeerOffer,
     capacity: Capacity,
 ) -> anyhow::Result<()> {
@@ -437,7 +476,7 @@ async fn join(
     io: &mut Io,
     ip: IpAddr,
     room: [u8; 32],
-    observed: SocketAddr,
+    observed: Vec<SocketAddr>,
     mut offer: PeerOffer,
 ) -> anyhow::Result<()> {
     offer.local_addrs = filter_local(offer.local_addrs);
@@ -481,6 +520,19 @@ async fn join(
 mod tests {
     use super::*;
     use crate::tokens::{add_token, revoke_token, tempdir};
+
+    #[test]
+    fn address_proof_expires() {
+        let key = [1; 32];
+        let addr = "203.0.113.9:443".parse().unwrap();
+        let o = Observed {
+            addr,
+            proof: *proof(&key, addr, 5).as_bytes(),
+        };
+        assert!(proven(&key, &o, 5) && proven(&key, &o, 6));
+        assert!(!proven(&key, &o, 7));
+        assert!(!proven(&[2; 32], &o, 5));
+    }
 
     #[test]
     fn waiting_reload_reads_the_latest_tokens() {

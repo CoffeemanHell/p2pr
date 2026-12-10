@@ -268,11 +268,14 @@ pub fn peer_fingerprint(conn: &quinn::Connection) -> Option<[u8; 32]> {
 
 pub fn peer_transport() -> quinn::TransportConfig {
     const WINDOW: u32 = 64 << 20;
+    // quinn closes the connection when a stream has more than 1024 separate pieces waiting for lost
+    // packets. With every other 1200-byte packet lost, this window holds about 900.
+    const STREAM_WINDOW: u32 = 2 << 20;
     // Unacknowledged data is buffered per connection, and a sender may serve several receivers.
     const SEND_WINDOW: u64 = 16 << 20;
     let mut t = quinn::TransportConfig::default();
     t.receive_window(WINDOW.into())
-        .stream_receive_window(WINDOW.into())
+        .stream_receive_window(STREAM_WINDOW.into())
         .send_window(SEND_WINDOW)
         .keep_alive_interval(Some(Duration::from_secs(5)))
         .max_idle_timeout(Some(
