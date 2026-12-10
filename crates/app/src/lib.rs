@@ -162,6 +162,7 @@ async fn send_inner(
         server: invite.server,
         pin: invite.pin,
         secret: secret.0,
+        sender: me.fp,
     };
     let _ = ev.send(Event::Code(ticket.encode()));
     let _ = ev.send(Event::Waiting);
@@ -190,9 +191,10 @@ async fn send_inner(
     let mut ok = false;
     let mut last = None;
     while let Some(r) = tasks.join_next().await {
-        match r.map_err(anyhow::Error::from)? {
-            Ok(()) => ok = true,
-            Err(e) => last = Some(e),
+        match r {
+            Ok(Ok(())) => ok = true,
+            Ok(Err(e)) => last = Some(e),
+            Err(e) => last = Some(anyhow::Error::from(e).into()),
         }
     }
     match (ok, last) {
@@ -202,7 +204,7 @@ async fn send_inner(
             Ok(())
         }
         (false, Some(e)) => Err(e),
-        (false, None) => Err(AppError::Server(p2ps_proto::ErrorCode::NoRoom)),
+        (false, None) => Err(anyhow::anyhow!("Kimse katılmadı.").into()),
     }
 }
 
@@ -240,6 +242,9 @@ async fn receive_inner(
     let _ = ev.send(Event::Source(rv.source_url.clone()));
     let my_offer = offer(&ep, &me, &key, Role::Receiver)?;
     let peer = rendezvous_join(rv, secret.room_id(), my_offer).await?;
+    if peer.offer.fp != ticket.sender {
+        return Err(AppError::PeerAuth);
+    }
     let _ = ev.send(Event::Paired {
         peer: 0,
         name: peer.name.clone(),

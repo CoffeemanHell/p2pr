@@ -35,12 +35,15 @@ impl Invite {
     }
 }
 
-/// Everything a receiver needs to join one room: where the server is, how to trust it, and the room secret.
+/// Everything a receiver needs to join one room: where the server is, how to trust it, the room
+/// secret, and the sender's certificate fingerprint.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Ticket {
     pub server: String,
     pub pin: [u8; 32],
     pub secret: [u8; 16],
+    /// Every receiver knows the room secret, so only this proves which offer is the sender's.
+    pub sender: [u8; 32],
 }
 
 impl Ticket {
@@ -76,6 +79,7 @@ mod tests {
             server: "p2p.example.org:7700".into(),
             pin: [4; 32],
             secret: [6; 16],
+            sender: [7; 32],
         };
         let s = t.encode();
         let body = s.strip_prefix("p2ps-room:").unwrap();

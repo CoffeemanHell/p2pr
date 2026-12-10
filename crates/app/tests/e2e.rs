@@ -352,6 +352,32 @@ mod transfer {
     }
 
     #[tokio::test]
+    async fn receiver_rejects_an_offer_not_from_the_ticket_sender() {
+        let src = tempdir();
+        std::fs::write(src.join("a.txt"), b"x").unwrap();
+        let n = net().await;
+        let (stx, srx) = mpsc::channel();
+        let _sender = tokio::spawn(send(
+            n.send_invite.clone(),
+            vec![src.join("a.txt")],
+            Capacity::default(),
+            stx,
+        ));
+        let Event::Code(code) = wait_for(&srx, |e| matches!(e, Event::Code(_))).await else {
+            unreachable!()
+        };
+        let mut ticket = Ticket::decode(&code).unwrap();
+        ticket.sender[0] ^= 1;
+        let dest = tempdir();
+        let (tx, rx) = mpsc::channel();
+        receive(ticket, dest.to_path_buf(), tx).await;
+        assert_eq!(
+            final_event(&rx).await,
+            Event::Failed("Karşı taraf doğrulanamadı.".into())
+        );
+    }
+
+    #[tokio::test]
     async fn name_conflict_gets_suffix() {
         let src = tempdir();
         let dest = tempdir();
@@ -528,6 +554,7 @@ mod transfer {
             server: n.send_invite.server.clone(),
             pin: n.send_invite.pin,
             secret: [9; 16],
+            sender: [0; 32],
         };
         receive(ticket, dest.to_path_buf(), tx).await;
         assert_eq!(

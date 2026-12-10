@@ -376,12 +376,31 @@ fn lock_entry(path: &Path) -> Result<EntryLock, String> {
         .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     match f.try_lock() {
+        // The holder unlinks the lock file on release, so a lock on a file no longer at `path` is stale.
+        Ok(()) if !still_at(&f, path) => Err(BUSY.into()),
         Ok(()) => Ok(EntryLock {
             path: path.to_path_buf(),
             _file: f,
         }),
         Err(std::fs::TryLockError::WouldBlock) => Err(BUSY.into()),
         Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn still_at(f: &std::fs::File, path: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (f.metadata(), std::fs::symlink_metadata(path)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Name tunnelling gives a recreated file the old creation time, but not the old write time.
+        a.creation_time() == b.creation_time() && a.last_write_time() == b.last_write_time()
     }
 }
 
@@ -426,6 +445,21 @@ async fn ack(tx: &mut quinn::SendStream, index: usize, ok: bool) -> anyhow::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_on_an_unlinked_file_is_refused() {
+        let dir = std::env::temp_dir().join(format!("p2ps-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("k.lock");
+        let f = std::fs::File::create(&p).unwrap();
+        assert!(still_at(&f, &p));
+        std::fs::remove_file(&p).unwrap();
+        assert!(!still_at(&f, &p));
+        std::fs::File::create(&p).unwrap();
+        assert!(!still_at(&f, &p));
+        drop(f);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn clear_staging_spares_entries_in_use() {
