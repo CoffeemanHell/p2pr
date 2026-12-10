@@ -19,6 +19,10 @@ anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 futures-util.workspace = true
+serde.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+ratatui.workspace = true
 
 [dev-dependencies]
 quinn.workspace = true

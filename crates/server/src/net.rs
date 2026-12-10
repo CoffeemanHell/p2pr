@@ -33,6 +33,8 @@ pub struct ServerConfig {
     pub state_dir: PathBuf,
     pub tokens: PathBuf,
     pub source_url: String,
+    /// Where to open the control socket (Unix only).
+    pub status: Option<PathBuf>,
 }
 
 pub struct ReloadHandle(mpsc::UnboundedSender<()>);
@@ -50,6 +52,8 @@ struct State {
     limits: Mutex<Limits>,
     source_url: String,
     conns: Arc<Semaphore>,
+    #[cfg(unix)]
+    started: Instant,
 }
 
 pub async fn run(cfg: ServerConfig, reload: impl Stream<Item = ()> + Unpin) -> anyhow::Result<()> {
@@ -94,8 +98,33 @@ fn start(cfg: ServerConfig) -> anyhow::Result<(quinn::Endpoint, Arc<State>)> {
         limits: Mutex::new(Limits::default()),
         source_url: cfg.source_url,
         conns: Arc::new(Semaphore::new(MAX_CONNS)),
+        #[cfg(unix)]
+        started: Instant::now(),
     });
+    #[cfg(unix)]
+    if let Some(path) = cfg.status {
+        open_status(&path, ep.local_addr()?, &state);
+    }
     Ok((ep, state))
+}
+
+#[cfg(unix)]
+fn open_status(path: &std::path::Path, listen: SocketAddr, state: &Arc<State>) {
+    use crate::status::{Reply, Request, Status, bind, serve};
+    let listener = match bind(path) {
+        Ok(l) => l,
+        Err(e) => return tracing::warn!("event=status error={e:#}"),
+    };
+    let state = state.clone();
+    tokio::spawn(serve(listener, move |req| match req {
+        Request::Status => Reply::Status(Status {
+            listen,
+            uptime: state.started.elapsed(),
+            connections: MAX_CONNS - state.conns.available_permits(),
+            rooms: state.rooms.lock().unwrap().list(Instant::now()),
+        }),
+        Request::Reload => Reply::Reload(reload_tokens(&state).map_err(|e| format!("{e:#}"))),
+    }));
 }
 
 async fn serve(ep: quinn::Endpoint, state: Arc<State>, mut reload: impl Stream<Item = ()> + Unpin) {
@@ -106,7 +135,9 @@ async fn serve(ep: quinn::Endpoint, state: Arc<State>, mut reload: impl Stream<I
                 Some(inc) => admit(&state, inc),
                 None => break,
             },
-            Some(()) = reload.next() => reload_tokens(&state),
+            Some(()) = reload.next() => {
+                let _ = reload_tokens(&state);
+            }
             _ = gc.tick() => {
                 let now = Instant::now();
                 let n = state.rooms.lock().unwrap().expire(now);
@@ -156,7 +187,8 @@ fn admit(state: &Arc<State>, inc: Incoming) {
     });
 }
 
-fn reload_tokens(state: &State) {
+/// Returns the number of rooms closed because their token is gone.
+fn reload_tokens(state: &State) -> anyhow::Result<usize> {
     match TokenStore::load(&state.tokens_path) {
         Ok(new) => {
             let mut tokens = state.tokens.lock().unwrap();
@@ -170,8 +202,12 @@ fn reload_tokens(state: &State) {
                 "event=reload tokens={} revoked_rooms={n}",
                 tokens.names().len()
             );
+            Ok(n)
         }
-        Err(e) => tracing::warn!("event=reload error={e:#}"),
+        Err(e) => {
+            tracing::warn!("event=reload error={e:#}");
+            Err(e)
+        }
     }
 }
 

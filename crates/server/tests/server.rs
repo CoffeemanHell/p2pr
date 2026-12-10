@@ -35,6 +35,7 @@ async fn setup() -> Env {
         state_dir: d.clone(),
         tokens: tokens.clone(),
         source_url: "https://example.org/src".into(),
+        status: Some(d.join("status.sock")),
     };
     let (addr, pin, reload) = spawn_for_test(cfg).await.unwrap();
     Env {
@@ -390,4 +391,55 @@ async fn failed_join_quota_blocks_live_room() {
         c.recv().await.unwrap(),
         ServerMsg::Error(ErrorCode::RateLimited)
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn status_socket_lists_rooms_and_reloads_tokens() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = setup().await;
+    let sock = env.tokens.with_file_name("status.sock");
+    let mode = std::fs::metadata(&sock).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    let st = p2ps_server::status::status(&sock).await.unwrap();
+    assert_eq!(st.listen, env.addr);
+    assert!(st.rooms.is_empty());
+
+    let (mut s, _) = Client::hello(&env, env.send_token).await;
+    s.send(&create([7; 32], offer(1, vec![]), 3, 2)).await;
+    assert_eq!(s.recv().await.unwrap(), ServerMsg::Waiting);
+    let (mut r, _) = Client::hello(&env, ANON).await;
+    r.send(&ClientMsg::Join {
+        room: [7; 32],
+        offer: offer(2, vec![]),
+    })
+    .await;
+    r.recv().await.unwrap();
+
+    let st = p2ps_server::status::status(&sock).await.unwrap();
+    assert_eq!(st.connections, 2);
+    let [room] = &st.rooms[..] else {
+        panic!("{st:?}");
+    };
+    assert_eq!(room.token, "ali");
+    assert_eq!(room.ip, env.addr.ip());
+    assert_eq!((room.admitted, room.receivers, room.per_ip), (1, 3, 2));
+
+    revoke_token(&env.tokens, "ali").unwrap();
+    assert_eq!(p2ps_server::status::reload(&sock).await.unwrap(), 1);
+    let st = p2ps_server::status::status(&sock).await.unwrap();
+    assert!(st.rooms.is_empty());
+    std::fs::write(&env.tokens, "bad line here\n").unwrap();
+    assert!(p2ps_server::status::reload(&sock).await.is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn idle_status_client_does_not_block_others() {
+    let env = setup().await;
+    let sock = env.tokens.with_file_name("status.sock");
+    let _idle = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    let ok = async { while p2ps_server::status::status(&sock).await.is_err() {} };
+    timeout(Duration::from_secs(5), ok).await.unwrap();
 }

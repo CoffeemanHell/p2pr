@@ -137,6 +137,26 @@ impl Rooms {
         before - self.rooms.len()
     }
 
+    /// Open rooms, oldest first.
+    #[cfg(unix)]
+    pub fn list(&self, now: Instant) -> Vec<crate::status::RoomInfo> {
+        let mut v: Vec<_> = self
+            .rooms
+            .values()
+            .filter(|r| r.alive(now))
+            .map(|r| crate::status::RoomInfo {
+                token: r.pairing.sender_token.clone(),
+                ip: r.pairing.sender_observed.ip(),
+                admitted: r.admitted(),
+                receivers: r.capacity.receivers,
+                per_ip: r.capacity.per_ip,
+                age: now.saturating_duration_since(r.created),
+            })
+            .collect();
+        v.sort_by_key(|r| std::cmp::Reverse(r.age));
+        v
+    }
+
     pub fn retain_owners(&mut self, keep: impl Fn(&[u8; 32]) -> bool) -> usize {
         let before = self.rooms.len();
         self.rooms.retain(|_, r| keep(&r.owner));
