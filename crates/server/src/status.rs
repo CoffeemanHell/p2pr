@@ -49,7 +49,7 @@ pub struct RoomInfo {
 
 pub(crate) struct Socket {
     listener: UnixListener,
-    /// Held while the socket is in use; without a holder the socket file is stale.
+    /// Held while the socket is in use, so that two servers cannot replace it at the same time.
     _lock: File,
     owner: u32,
 }
@@ -60,6 +60,10 @@ pub(crate) fn bind(path: &Path) -> anyhow::Result<Socket> {
         .with_context(|| format!("{} is in use", path.display()))?;
     let inner = || {
         if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+            // Another program may listen here without our lock.
+            if std::os::unix::net::UnixStream::connect(path).is_ok() {
+                return Err(std::io::ErrorKind::AddrInUse.into());
+            }
             std::fs::remove_file(path)?;
         }
         let l = UnixListener::bind(path)?;
@@ -134,6 +138,14 @@ mod tests {
         drop(first);
         assert!(path.exists());
         bind(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_socket_of_another_program_is_kept() {
+        let path = tempdir().join("s.sock");
+        let _other = UnixListener::bind(&path).unwrap();
+        assert!(bind(&path).is_err());
+        assert!(UnixStream::connect(&path).await.is_ok());
     }
 
     #[tokio::test]
