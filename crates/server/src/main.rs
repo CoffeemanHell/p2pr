@@ -81,10 +81,13 @@ fn public_address(args: &Args, state: &Path) -> anyhow::Result<Option<String>> {
 #[cfg(unix)]
 fn become_owner(state: &Path) -> anyhow::Result<()> {
     use std::os::unix::{fs::MetadataExt, process::CommandExt};
-    let owner = std::fs::metadata(state).with_context(|| state.display().to_string())?;
-    if std::fs::metadata("/proc/self")?.uid() != 0 || owner.uid() == 0 {
+    let root = std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0);
+    let Some(owner) = std::fs::metadata(state)
+        .ok()
+        .filter(|o| root && o.uid() != 0)
+    else {
         return Ok(());
-    }
+    };
     let err = std::process::Command::new("setpriv")
         .arg(format!("--reuid={}", owner.uid()))
         .arg(format!("--regid={}", owner.gid()))
@@ -187,6 +190,11 @@ fn sighup() -> anyhow::Result<impl futures_util::Stream<Item = ()>> {
 #[cfg(test)]
 mod tests {
     use super::{Args, public_address, valid_public};
+
+    #[test]
+    fn only_root_changes_user() {
+        assert!(super::become_owner(std::path::Path::new("/nonexistent/p2ps")).is_ok());
+    }
 
     #[test]
     fn public_address_is_remembered() {
