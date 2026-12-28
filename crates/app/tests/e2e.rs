@@ -738,6 +738,7 @@ mod transfer {
         if let Ok(mut s) = conn.open_uni().await {
             let mut head = index.to_be_bytes().to_vec();
             head.extend_from_slice(&offset.to_be_bytes());
+            head.push(0);
             let _ = s.write_all(&head).await;
             let _ = s.write_all(data).await;
             let _ = s.finish();
@@ -995,11 +996,13 @@ async fn waiting_sender_survives_idle_timeout() {
 /// Forwards UDP between the first client and `to` through a link with a limited rate, which drops
 /// every other packet while its queue is full. That is what slow start causes at twice the rate.
 #[cfg(not(windows))]
-async fn bottleneck(to: std::net::SocketAddr) -> std::net::SocketAddr {
+async fn bottleneck(
+    to: std::net::SocketAddr,
+    bytes_per_sec: f64,
+    one_way: Duration,
+) -> std::net::SocketAddr {
     use tokio::{sync::mpsc, time::Instant};
-    const BYTES_PER_SEC: f64 = 20e6;
     const QUEUE: Duration = Duration::from_millis(100);
-    const ONE_WAY: Duration = Duration::from_millis(50);
     let socket = || {
         let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
         let _ = s.set_recv_buffer_size(8 << 20);
@@ -1036,18 +1039,18 @@ async fn bottleneck(to: std::net::SocketAddr) -> std::net::SocketAddr {
                 if full && odd {
                     continue;
                 }
-                free_at += Duration::from_secs_f64(n as f64 / BYTES_PER_SEC);
+                free_at += Duration::from_secs_f64(n as f64 / bytes_per_sec);
                 (free_at, to)
             };
-            let _ = tx.send((at + ONE_WAY, buf[..n].to_vec(), dst));
+            let _ = tx.send((at + one_way, buf[..n].to_vec(), dst));
         }
     });
     addr
 }
 
+/// A peer connection from the sender to the receiver through `bottleneck`.
 #[cfg(not(windows))]
-#[tokio::test(flavor = "multi_thread")]
-async fn transfer_survives_a_slow_start_that_overfills_the_link() {
+async fn linked(bytes_per_sec: f64, one_way: Duration) -> (quinn::Connection, quinn::Connection) {
     let (s_ep, r_ep) = (bind_endpoint().unwrap(), bind_endpoint().unwrap());
     let (s_id, r_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
     let transport = || std::sync::Arc::new(p2ps_proto::peer_transport());
@@ -1058,10 +1061,19 @@ async fn transfer_survives_a_slow_start_that_overfills_the_link() {
     let mut cc = p2ps_proto::client_config(r_id.fp, alpn, Some(&s_id)).unwrap();
     cc.transport_config(transport());
     let port = r_ep.local_addr().unwrap().port();
-    let link = bottleneck(([127, 0, 0, 1], port).into()).await;
+    let link = bottleneck(([127, 0, 0, 1], port).into(), bytes_per_sec, one_way).await;
+    tokio::join!(
+        async { s_ep.connect_with(cc, link, "p2ps").unwrap().await.unwrap() },
+        async { r_ep.accept().await.unwrap().await.unwrap() }
+    )
+}
+
+#[cfg(not(windows))]
+#[tokio::test(flavor = "multi_thread")]
+async fn transfer_survives_a_slow_start_that_overfills_the_link() {
+    let (c, r) = linked(20e6, Duration::from_millis(50)).await;
     const SIZE: usize = 60 << 20;
     let send = async {
-        let c = s_ep.connect_with(cc, link, "p2ps").unwrap().await.unwrap();
         let mut s = c.open_uni().await.unwrap();
         let block = vec![7; 1 << 20];
         for _ in 0..SIZE >> 20 {
@@ -1072,17 +1084,52 @@ async fn transfer_survives_a_slow_start_that_overfills_the_link() {
         anyhow::Ok(())
     };
     let recv = async {
-        let c = r_ep.accept().await.unwrap().await.unwrap();
-        let mut s = c.accept_uni().await.unwrap();
+        let mut s = r.accept_uni().await.unwrap();
         let (mut n, start) = (0, Instant::now());
         while let Some(chunk) = s.read_chunk(1 << 20).await? {
             n += chunk.len();
         }
-        c.close(0u32.into(), b"");
+        r.close(0u32.into(), b"");
         println!("{:.1} MB/s", n as f64 / 1e6 / start.elapsed().as_secs_f64());
         anyhow::Ok(n)
     };
     let (sent, got) = tokio::join!(send, recv);
     assert_eq!(got.unwrap(), SIZE);
     sent.unwrap();
+}
+
+#[cfg(not(windows))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_not_limited_to_one_stream_window_per_round_trip() {
+    // One stream carries at most its 2 MiB window per 400 ms round trip here: 5.2 MB/s.
+    let (s, r) = linked(30e6, Duration::from_millis(200)).await;
+    const SIZE: usize = 64 << 20;
+    let (src, dest) = (tempdir(), tempdir());
+    let data: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+    std::fs::write(src.join("big"), &data).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let (entries, sources) = p2ps::build_manifest(&[src.join("big")], &cancel, |_, _| {}).unwrap();
+    let times = std::sync::Mutex::new((None, None));
+    let (sent, got) = tokio::join!(
+        p2ps::send_files(&s, &entries, &sources, |_| {}),
+        p2ps::recv_files(&r, &dest, |p| {
+            let mut t = times.lock().unwrap();
+            if p.done >= p.total / 2 && t.0.is_none() {
+                t.0 = Some(Instant::now());
+            }
+            if p.done == p.total {
+                t.1 = Some(Instant::now());
+            }
+        })
+    );
+    sent.unwrap();
+    got.unwrap();
+    let (Some(half), Some(end)) = *times.lock().unwrap() else {
+        panic!("no progress")
+    };
+    // The second half, after the connection has sped up.
+    let rate = (SIZE / 2) as f64 / 1e6 / (end - half).as_secs_f64();
+    println!("{rate:.1} MB/s");
+    assert!(rate > 10.0, "{rate:.1} MB/s");
+    assert!(std::fs::read(dest.join("big")).unwrap() == data);
 }

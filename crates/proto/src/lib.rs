@@ -13,6 +13,8 @@ pub use tls::{
     server_config_with, spki_fingerprint,
 };
 
-pub const PROTO_VERSION: u16 = 3;
+pub const PROTO_VERSION: u16 = 4;
 pub const ALPN_SERVER: &[u8] = b"p2ps/2";
-pub const ALPN_PEER: &[u8] = b"p2ps-peer/1";
+pub const ALPN_PEER: &[u8] = b"p2ps-peer/2";
+/// Streams that carry one file at the same time.
+pub const LANES: usize = 16;
