@@ -268,7 +268,7 @@ impl App {
             }
             KeyCode::Char('e') if self.can_add => self.mode = Mode::Add(String::new()),
             KeyCode::Char('e') => {
-                self.note = "Davet eklemek için paneli --public HOST:PORT ile aç.".into()
+                self.note = "Davet eklemek için paneli bir kez --public HOST:PORT ile aç.".into()
             }
             KeyCode::Char('i') => {
                 if let Some(n) = self.selected.selected().and_then(|i| self.invites.get(i)) {

@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use p2ps_proto::{MAX_BIG, read_big, write_big};
+use p2ps_proto::{LANES, MAX_BIG, read_big, write_big};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -37,7 +37,14 @@ pub const BAD_DATA: &str = "Göndericiden geçersiz veri.";
 pub const NO_SPACE: &str = "Yeterli disk alanı yok.";
 pub const BUSY: &str = "Bu dosya başka bir işlemde alınıyor.";
 const CHUNK: usize = 1 << 20;
-const HEADER: usize = 12;
+const HEADER: usize = 13;
+
+/// Streams for the rest of a file: block `k` of `CHUNK` bytes goes on stream `k % lanes(left)`.
+fn lanes(left: u64) -> usize {
+    usize::try_from(left.div_ceil(CHUNK as u64))
+        .unwrap_or(LANES)
+        .clamp(1, LANES)
+}
 
 fn fail(conn: &quinn::Connection, msg: &str) -> anyhow::Error {
     let reason: Vec<u8> = msg.bytes().take(200).collect();
@@ -100,27 +107,37 @@ async fn send_inner(
     let mut buf = vec![0u8; CHUNK];
     for (i, (entry, src)) in entries.iter().zip(sources).enumerate() {
         let offset = offsets[i];
-        let mut s = conn.open_uni().await?;
-        let mut head = (i as u32).to_be_bytes().to_vec();
-        head.extend_from_slice(&offset.to_be_bytes());
-        s.write_all(&head).await?;
+        let mut left = entry.size - offset;
+        let mut streams = Vec::with_capacity(lanes(left));
+        for lane in 0..lanes(left) {
+            let mut s = conn.open_uni().await?;
+            let mut head = (i as u32).to_be_bytes().to_vec();
+            head.extend_from_slice(&offset.to_be_bytes());
+            head.push(lane as u8);
+            s.write_all(&head).await?;
+            streams.push(s);
+        }
         let mut f = tokio::fs::File::open(src)
             .await
             .with_context(|| src.display().to_string())?;
         f.seek(SeekFrom::Start(offset)).await?;
-        let mut left = entry.size - offset;
-        while left > 0 {
+        for block in 0.. {
+            if left == 0 {
+                break;
+            }
             let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-            let n = f.read(&mut buf[..want]).await?;
-            if n == 0 {
+            if f.read_exact(&mut buf[..want]).await.is_err() {
                 bail!("Dosya okunamadı: {}", src.display());
             }
-            s.write_all(&buf[..n]).await?;
-            left -= n as u64;
-            done += n as u64;
+            let lane = block % streams.len();
+            streams[lane].write_all(&buf[..want]).await?;
+            left -= want as u64;
+            done += want as u64;
             progress(Progress { done, total });
         }
-        s.finish()?;
+        for s in &mut streams {
+            s.finish()?;
+        }
     }
     let mut acked = vec![false; entries.len()];
     while acked.iter().any(|a| !a) {
@@ -306,20 +323,27 @@ async fn recv_inner(
     progress(Progress { done, total });
     let mut finals = Vec::with_capacity(entries.len());
     // The space check assumes manifest order.
-    for expected in 0..entries.len() {
-        let mut s = conn.accept_uni().await?;
-        let mut head = [0u8; HEADER];
-        s.read_exact(&mut head)
-            .await
-            .map_err(|_| fail(conn, BAD_DATA))?;
-        let index = u32::from_be_bytes(head[..4].try_into().expect("4 bytes")) as usize;
-        let offset = u64::from_be_bytes(head[4..].try_into().expect("8 bytes"));
-        if index != expected || offset != offsets[index] {
-            return Err(fail(conn, BAD_DATA));
-        }
+    for index in 0..entries.len() {
+        let offset = offsets[index];
         let entry = &entries[index];
+        let mut streams = Vec::with_capacity(lanes(entry.size - offset));
+        for lane in 0..lanes(entry.size - offset) {
+            let mut s = conn.accept_uni().await?;
+            let mut head = [0u8; HEADER];
+            s.read_exact(&mut head)
+                .await
+                .map_err(|_| fail(conn, BAD_DATA))?;
+            // Streams are accepted in the order they were opened.
+            if head[..4] != (index as u32).to_be_bytes()
+                || head[4..12] != offset.to_be_bytes()
+                || usize::from(head[12]) != lane
+            {
+                return Err(fail(conn, BAD_DATA));
+            }
+            streams.push(s);
+        }
         if let Resume::Done(fin) = &resume[index] {
-            if s.read_chunk(1).await?.is_some() {
+            if streams[0].read_chunk(1).await?.is_some() {
                 return Err(fail(conn, BAD_DATA));
             }
             finals.push(fin.clone());
@@ -333,7 +357,7 @@ async fn recv_inner(
                 .await
                 .map_err(|e| fail(conn, &e))?,
         };
-        receive_part(conn, &mut s, part, offset, entry.size, |n| {
+        receive_part(conn, &mut streams, part, offset, entry.size, |n| {
             done += n;
             progress(Progress { done, total });
         })
@@ -413,10 +437,10 @@ async fn check_space(
     Ok(())
 }
 
-/// Writes the rest of a `size`-byte file from `s` into `part`, starting at `offset`.
+/// Writes the rest of a `size`-byte file from `streams` into `part`, starting at `offset`.
 async fn receive_part(
     conn: &quinn::Connection,
-    s: &mut quinn::RecvStream,
+    streams: &mut [quinn::RecvStream],
     part: &Path,
     offset: u64,
     size: u64,
@@ -430,18 +454,28 @@ async fn receive_part(
         f
     };
     let mut left = size - offset;
-    while let Some(chunk) = s.read_chunk(CHUNK).await? {
-        if chunk.len() as u64 > left {
-            return Err(fail(conn, BAD_DATA));
+    for block in 0.. {
+        if left == 0 {
+            break;
         }
-        f.write_all(&chunk).await?;
-        left -= chunk.len() as u64;
-        received(chunk.len() as u64);
+        let lane = block % streams.len();
+        let mut want = CHUNK.min(usize::try_from(left).unwrap_or(usize::MAX));
+        while want > 0 {
+            let Some(chunk) = streams[lane].read_chunk(want).await? else {
+                return Err(fail(conn, BAD_DATA));
+            };
+            f.write_all(&chunk).await?;
+            want -= chunk.len();
+            left -= chunk.len() as u64;
+            received(chunk.len() as u64);
+        }
     }
     f.flush().await?;
     drop(f);
-    if left > 0 {
-        return Err(fail(conn, BAD_DATA));
+    for s in streams {
+        if s.read_chunk(1).await?.is_some() {
+            return Err(fail(conn, BAD_DATA));
+        }
     }
     Ok(())
 }

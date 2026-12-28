@@ -269,7 +269,8 @@ pub fn peer_fingerprint(conn: &quinn::Connection) -> Option<[u8; 32]> {
 pub fn peer_transport() -> quinn::TransportConfig {
     const WINDOW: u32 = 64 << 20;
     // quinn closes the connection when a stream has more than 1024 separate pieces waiting for lost
-    // packets. With every other 1200-byte packet lost, this window holds about 900.
+    // packets. With every other 1200-byte packet lost, this window holds about 900. A file is spread
+    // over `LANES` streams, so the data in flight is not limited to one window per round trip.
     const STREAM_WINDOW: u32 = 2 << 20;
     // Unacknowledged data is buffered per connection, and a sender may serve several receivers.
     const SEND_WINDOW: u64 = 16 << 20;
@@ -284,7 +285,7 @@ pub fn peer_transport() -> quinn::TransportConfig {
                 .try_into()
                 .expect("idle timeout fits"),
         ))
-        .max_concurrent_uni_streams(1u32.into())
+        .max_concurrent_uni_streams(quinn::VarInt::from_u32(crate::LANES as u32))
         .max_concurrent_bidi_streams(1u32.into())
         .datagram_receive_buffer_size(None);
     t
@@ -422,10 +423,18 @@ mod tests {
         let c = Identity::generate().unwrap();
         let (_a, conn) = pair(&s, c.fp, &c, s.fp).await;
         let conn = conn.unwrap();
-        let mut first = conn.open_uni().await.unwrap();
-        first.write_all(b"x").await.unwrap();
-        let second = tokio::time::timeout(Duration::from_secs(1), conn.open_uni()).await;
-        assert!(second.is_err());
+        let mut open = Vec::new();
+        while let Ok(s) = tokio::time::timeout(Duration::from_secs(1), conn.open_uni()).await {
+            let mut s = s.unwrap();
+            s.write_all(b"x").await.unwrap();
+            open.push(s);
+        }
+        // The stream `pair` used may not have been credited back yet.
+        assert!(
+            (crate::LANES - 1..=crate::LANES).contains(&open.len()),
+            "{}",
+            open.len()
+        );
         assert_eq!(conn.max_datagram_size(), None);
     }
 

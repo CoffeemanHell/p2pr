@@ -54,12 +54,12 @@ sudo -u p2ps p2ps-server token revoke alice
 sudo systemctl reload p2ps
 ```
 
-`add` prints the invite line to hand to the sender; receivers need no token. The token file stores only the BLAKE3 digest of each token.
+`add` prints the invite line to hand to the sender; receivers need no token. The token file stores only the BLAKE3 digest of each token. `--public` is remembered in the state directory, so later `add` and `panel` commands can leave it out.
 
 ## Control panel
 
 ```sh
-sudo -u p2ps p2ps-server panel --public p2p.example.org:7700
+sudo p2ps-server panel
 ```
 
-The panel shows the rooms that still wait for receivers, the invites and the recent log events, and adds or revokes invites without a separate reload. `--public` is needed only to add invites. It must run as the owner of the token directory, and it reads the live state from the server's `--status` socket, which only that user and root can open. Transfers do not pass through the server, so the panel cannot show them.
+The panel shows the rooms that still wait for receivers, the invites and the recent log events, and adds or revokes invites without a separate reload. Adding invites needs the public address, given once with `--public p2p.example.org:7700`. Started by root, the panel and the token commands run as the owner of the state directory, so the files they write stay readable by the server. The panel reads the live state from the server's `--status` socket, which only that user and root can open. Transfers do not pass through the server, so the panel cannot show them.
